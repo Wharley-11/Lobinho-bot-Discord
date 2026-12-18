@@ -9,7 +9,7 @@ import unicodedata
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Optional
+from typing import Awaitable, Callable, Optional
 
 import cv2
 import mss
@@ -93,10 +93,21 @@ async def start_server(nome: str) -> str:
     return await asyncio.to_thread(open_world_and_invite_sync, cfg)
 
 
-async def invite_server(nome: str) -> str:
-    """Envia um convite a partir do painel Social ja aberto no Minecraft."""
+async def invite_server(
+    nome: str,
+    on_waiting: Optional[Callable[[], Awaitable[None]]] = None,
+    on_confirmed: Optional[Callable[[], Awaitable[None]]] = None,
+) -> str:
+    """Solicita confirmacao local e envia o convite pelo painel Social."""
     nick = _validate_nick(nome)
     cfg = InviteConfig(target_nick=nick)
+    if on_waiting is not None:
+        await on_waiting()
+    confirmed = await asyncio.to_thread(_confirm_invite_request_sync, 5.0)
+    if not confirmed:
+        return "Pedido negado pelo dono(a) do servidor."
+    if on_confirmed is not None:
+        await on_confirmed()
     return await asyncio.to_thread(invite_from_social_panel_sync, cfg)
 
 
@@ -126,6 +137,37 @@ def status_minecraft_sync() -> str:
 def _minecraft_is_running_sync() -> bool:
     _validate_platform()
     return _find_minecraft_window() is not None
+
+
+def _confirm_invite_request_sync(timeout_seconds: float = 5.0) -> bool:
+    _validate_platform()
+    import winsound
+
+    message_box_yes_no = 0x00000004
+    message_box_question = 0x00000020
+    message_box_foreground = 0x00010000
+    message_box_topmost = 0x00040000
+    winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
+    result = ctypes.windll.user32.MessageBoxTimeoutW(
+        None,
+        ctypes.c_wchar_p("Auu! Recebi um convite do Mine, vamos lá?"),
+        ctypes.c_wchar_p("Convite do Minecraft"),
+        message_box_yes_no
+        | message_box_question
+        | message_box_foreground
+        | message_box_topmost,
+        0,
+        int(timeout_seconds * 1000),
+    )
+    if result == 0:
+        raise ctypes.WinError()
+    if result == 32000:
+        return True
+    if result in (6, 7):
+        return result == 6
+    raise MinecraftAutomationError(
+        f"A confirmacao do Windows retornou um resultado inesperado: {result}."
+    )
 
 
 def close_minecraft_world_sync() -> str:
@@ -500,7 +542,15 @@ def _open_invite_modal(win, timeout: float = 15.0) -> object:
 def _open_invite_from_social_panel(win, timeout: float = 15.0) -> object:
     items, atual = _wait_for_text(
         win,
-        ["convidar para jogar", "convidar amigos", "amigos online", "amigos offline"],
+        [
+            "continuar jogo",
+            "jogo pausado",
+            "social",
+            "convidar para jogar",
+            "convidar amigos",
+            "amigos online",
+            "amigos offline",
+        ],
         timeout=timeout,
         debug_tag="painel_social_convite",
     )
@@ -510,12 +560,30 @@ def _open_invite_from_social_panel(win, timeout: float = 15.0) -> object:
         if score >= 0.35
     )
 
-    if any(marker in normalized_text for marker in (
-        "convidar amigos",
-        "amigos online",
-        "amigos offline",
-    )):
+    modal_markers = ("convidar amigos", "amigos online", "amigos offline")
+    if any(marker in normalized_text for marker in modal_markers):
         return atual
+
+    pause_markers = ("continuar jogo", "jogo pausado")
+    if any(marker in normalized_text for marker in pause_markers):
+        social_pos = _find_text_center(atual, items, ["social"])
+        if social_pos is not None:
+            _click_screen_pos(*social_pos)
+        else:
+            atual = _rel_click(atual, 0.93, 0.07)
+        items, atual = _wait_for_text(
+            atual,
+            ["convidar para jogar", *modal_markers],
+            timeout=timeout,
+            debug_tag="painel_social_aberto",
+        )
+        normalized_text = " ".join(
+            _normalize_text(text)
+            for _, text, score in items
+            if score >= 0.35
+        )
+        if any(marker in normalized_text for marker in modal_markers):
+            return atual
 
     invite_pos = _find_text_center(atual, items, ["convidar para jogar"])
     if invite_pos is not None:
@@ -598,26 +666,26 @@ def _square_patch(
 
 
 def _wait_for_send_button(win, timeout: float) -> tuple[Optional[tuple[int, int]], object]:
-    send_tokens = ["1", "convite", "conite", "conuite", "envia", "enwiar", "enviar"]
     try:
-        items, atual = _wait_for_text(
+        _, atual = _wait_for_text(
             win,
-            send_tokens,
+            ["1", "convite", "conite", "conuite", "envia", "enwiar", "enviar"],
             timeout=timeout,
             debug_tag="botao_envio",
         )
-        send_pos = _find_send_button_center(atual, items)
-        return send_pos, atual
     except MinecraftScreenTimeout:
-        img, atual = _capture_window_bgr(win)
-        items = _ocr_items(img)
-        send_pos = _find_send_button_center(atual, items)
-        return send_pos, atual
+        atual = win
+
+    img, atual = _capture_window_bgr(atual)
+    items = _ocr_items(img)
+    send_pos = _find_send_button_center(atual, items, img)
+    return send_pos, atual
 
 
 def _find_send_button_center(
     win,
     items: list,
+    img: Optional[np.ndarray] = None,
 ) -> Optional[tuple[int, int]]:
     for points, text, score in items:
         if score < 0.35:
@@ -665,6 +733,60 @@ def _find_send_button_center(
                 int(win.left + (min(xs) + max(xs)) / 2),
                 int(win.top + (min(ys) + max(ys)) / 2),
             )
+
+    if img is None:
+        return None
+
+    height, width = img.shape[:2]
+    crop_left = int(width * 0.48)
+    crop_top = int(height * 0.86)
+    button_crop = img[
+        crop_top:int(height * 0.99),
+        crop_left:int(width * 0.76),
+    ]
+    if button_crop.size == 0:
+        return None
+
+    button_items = _ocr_items(button_crop, scale=2.0)
+    send_items = []
+    invite_items = []
+    invite_markers = ("convite", "conite", "conuite")
+
+    for points, text, score in button_items:
+        if score < 0.35:
+            continue
+        normalized = _normalize_text(text)
+        xs = [point[0] for point in points]
+        ys = [point[1] for point in points]
+        bounds = (
+            min(xs) + crop_left,
+            min(ys) + crop_top,
+            max(xs) + crop_left,
+            max(ys) + crop_top,
+        )
+
+        if any(marker in normalized for marker in ("enviar", "envia", "enwiar", "envian")):
+            send_items.append(bounds)
+
+        has_invite = any(marker in normalized for marker in invite_markers)
+        has_one = "1" in normalized or any(
+            normalized.startswith(prefix + marker)
+            for prefix in ("l", "i")
+            for marker in invite_markers
+        )
+        if has_invite and has_one:
+            invite_items.append(bounds)
+
+    for send_bounds in send_items:
+        send_center_y = (send_bounds[1] + send_bounds[3]) / 2
+        for invite_bounds in invite_items:
+            invite_center_y = (invite_bounds[1] + invite_bounds[3]) / 2
+            if abs(send_center_y - invite_center_y) > 40:
+                continue
+            x = int((min(send_bounds[0], invite_bounds[0]) + max(send_bounds[2], invite_bounds[2])) / 2)
+            y = int((min(send_bounds[1], invite_bounds[1]) + max(send_bounds[3], invite_bounds[3])) / 2)
+            return int(win.left + x), int(win.top + y)
+
     return None
 
 
