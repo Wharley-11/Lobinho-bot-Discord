@@ -1,11 +1,9 @@
 import logging
-import os
 
 import discord
 from discord.ext import commands
-from dotenv import load_dotenv
 
-load_dotenv()
+from core.config import DISCORD_TOKEN, GUILD_ID
 
 log = logging.getLogger("bot")
 
@@ -18,7 +16,8 @@ EXTENSOES = [
 class ServerBot(commands.Bot):
     def __init__(self) -> None:
         intents = discord.Intents.default()
-        intents.message_content = True  # necessário apenas para os comandos com "!"
+        intents.members = True
+        intents.message_content = True
         super().__init__(command_prefix="!", intents=intents)
 
     async def setup_hook(self) -> None:
@@ -33,12 +32,11 @@ class ServerBot(commands.Bot):
         Com GUILD_ID definido no .env, a sincronização vale só para esse
         servidor e aparece na hora. Sem ele, é global e pode demorar.
         """
-        guild_id = os.getenv("GUILD_ID")
-        if guild_id:
-            guild = discord.Object(id=int(guild_id))
+        if GUILD_ID:
+            guild = discord.Object(id=int(GUILD_ID))
             self.tree.copy_global_to(guild=guild)
             comandos = await self.tree.sync(guild=guild)
-            log.info("%d comandos sincronizados no servidor %s", len(comandos), guild_id)
+            log.info("%d comandos sincronizados no servidor %s", len(comandos), GUILD_ID)
         else:
             comandos = await self.tree.sync()
             log.info("%d comandos sincronizados globalmente", len(comandos))
@@ -48,10 +46,9 @@ class ServerBot(commands.Bot):
 
 
 def main() -> None:
-    token = os.getenv("DISCORD_TOKEN")
-    if not token:
+    if not DISCORD_TOKEN:
         raise RuntimeError("Defina DISCORD_TOKEN no arquivo .env")
-    ServerBot().run(token)
+    ServerBot().run(DISCORD_TOKEN)
 
 
 if __name__ == "__main__":
