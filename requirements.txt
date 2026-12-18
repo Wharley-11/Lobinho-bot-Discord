@@ -1,0 +1,8 @@
+discord.py
+python-dotenv
+numpy
+opencv-python
+mss
+PyDirectInput
+PyGetWindow
+rapidocr-onnxruntime
