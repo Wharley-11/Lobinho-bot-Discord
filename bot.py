@@ -10,6 +10,7 @@ log = logging.getLogger("bot")
 # Módulos (cogs) carregados na inicialização
 EXTENSOES = [
     "cogs.servidor",
+    "cogs.welcome",
 ]
 
 
