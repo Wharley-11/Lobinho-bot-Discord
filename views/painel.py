@@ -22,7 +22,7 @@ def criar_embed_painel() -> discord.Embed:
     embed.add_field(name="Convidar", value="Envia um convite com o servidor já aberto.", inline=False)
     embed.add_field(name="Status", value="Mostra se o servidor está ativo.", inline=False)
     embed.add_field(name="Desligar", value="Fecha o servidor, com confirmação.", inline=False)
-    embed.set_footer(text="Iniciar, convidar e desligar exigem permissão de administrador.")
+    embed.set_footer(text="Desligar exige permissão de administrador.")
     return embed
 
 
@@ -93,20 +93,18 @@ class PainelView(discord.ui.View):
 
     @discord.ui.button(label="Iniciar", style=discord.ButtonStyle.success, custom_id="painel:iniciar")
     async def iniciar(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        if await self._exigir_admin(interaction):
-            await interaction.response.send_modal(
-                NomeModal(
-                    "Iniciar servidor",
-                    lambda nome, _: self.servidor.iniciar(nome),
-                )
+        await interaction.response.send_modal(
+            NomeModal(
+                "Iniciar servidor",
+                lambda nome, _: self.servidor.iniciar(nome),
             )
+        )
 
     @discord.ui.button(label="Convidar", style=discord.ButtonStyle.primary, custom_id="painel:convidar")
     async def convidar(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        if await self._exigir_admin(interaction):
-            await interaction.response.send_modal(
-                NomeModal("Convidar jogador", self.servidor.convidar)
-            )
+        await interaction.response.send_modal(
+            NomeModal("Convidar jogador", self.servidor.convidar)
+        )
 
     @discord.ui.button(label="Status", style=discord.ButtonStyle.secondary, custom_id="painel:status")
     async def status(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:

@@ -133,8 +133,6 @@ class Servidor(commands.Cog):
         description="Inicia o servidor e convida o jogador informado",
     )
     @app_commands.describe(nome="Nome de usuário do jogador que será convidado")
-    @app_commands.default_permissions(administrator=True)
-    @commands.has_permissions(administrator=True)
     async def start_server(self, ctx: commands.Context, *, nome: str) -> None:
         async with ctx.typing():
             resultado = await self.iniciar(nome)
@@ -145,8 +143,6 @@ class Servidor(commands.Cog):
         description="Convida um jogador pelo painel Social já aberto",
     )
     @app_commands.describe(nome="Nome de usuário do jogador que será convidado")
-    @app_commands.default_permissions(administrator=True)
-    @commands.has_permissions(administrator=True)
     async def invite_server(self, ctx: commands.Context, *, nome: str) -> None:
         if ctx.interaction is not None:
             await ctx.interaction.response.defer(thinking=True, ephemeral=True)
