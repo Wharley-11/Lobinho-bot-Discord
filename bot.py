@@ -11,6 +11,7 @@ log = logging.getLogger("bot")
 EXTENSOES = [
     "cogs.servidor",
     "cogs.welcome",
+    "cogs.voice",
 ]
 
 

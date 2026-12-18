@@ -8,7 +8,6 @@ import time
 import unicodedata
 from dataclasses import dataclass
 from difflib import SequenceMatcher
-from pathlib import Path
 from typing import Awaitable, Callable, Optional
 
 import cv2
@@ -49,7 +48,7 @@ class InviteConfig:
     checkbox_offset_x: int = 95
     launch_timeout: float = 60.0
     world_load_timeout: float = 120.0
-    modal_timeout: float = 20.0
+    modal_timeout: float = 45.0
     max_scroll_attempts: int = 8
     ocr_scale: float = 1.5
     min_nick_similarity: float = 0.72
@@ -199,13 +198,6 @@ def close_minecraft_world_sync() -> str:
         return "Servidor desligado. A janela do Minecraft foi fechada."
 
 
-def _scroll_wheel(delta: int) -> None:
-    if os.name != "nt":
-        raise MinecraftAutomationError("A automacao do mouse exige Windows.")
-    mouseeventf_wheel = 0x0800
-    ctypes.windll.user32.mouse_event(mouseeventf_wheel, 0, 0, int(delta), 0)
-
-
 def _press_arrow_scroll(direction: str = "down", presses: int = 4) -> None:
     key = "down" if direction == "down" else "up"
     for _ in range(presses):
@@ -247,6 +239,17 @@ def _find_active_minecraft_window():
         return None
 
 
+def _focus_minecraft_window(win):
+    try:
+        if win.isMinimized:
+            win.restore()
+        if not win.isActive:
+            win.activate()
+        return win
+    except gw.PyGetWindowException:
+        return _get_minecraft_window(timeout=10.0)
+
+
 def _get_minecraft_window(timeout: float = 45.0):
     deadline = time.perf_counter() + timeout
     last_error = ""
@@ -262,7 +265,7 @@ def _get_minecraft_window(timeout: float = 45.0):
 
 
 def _capture_window_bgr(win) -> tuple[np.ndarray, object]:
-    atual = _find_active_minecraft_window() or win
+    atual = _focus_minecraft_window(win)
     try:
         left = max(0, int(atual.left))
         top = max(0, int(atual.top))
@@ -282,16 +285,13 @@ def _capture_window_bgr(win) -> tuple[np.ndarray, object]:
 
 def _click_screen_pos(x: int, y: int, retries: int = 1) -> None:
     for _ in range(retries):
-        pydirectinput.moveTo(x, y)
-        time.sleep(0.08)
-        pydirectinput.mouseDown(x=x, y=y, button="left")
-        time.sleep(0.08)
-        pydirectinput.mouseUp(x=x, y=y, button="left")
-        time.sleep(0.12)
+        pydirectinput.moveTo(x, y, _pause=False)
+        time.sleep(0.06)
+        pydirectinput.press("enter", interval=0, _pause=False)
 
 
 def _rel_click(win, rx: float, ry: float, retries: int = 1) -> object:
-    atual = _find_active_minecraft_window() or win
+    atual = _focus_minecraft_window(win)
     x = int(atual.left + atual.width * rx)
     y = int(atual.top + atual.height * ry)
     _click_screen_pos(x, y, retries=retries)
@@ -299,13 +299,15 @@ def _rel_click(win, rx: float, ry: float, retries: int = 1) -> object:
 
 
 def _ocr_items(img: np.ndarray, scale: float = 1.5):
-    resized = cv2.resize(
-        img,
-        None,
-        fx=scale,
-        fy=scale,
-        interpolation=cv2.INTER_CUBIC,
-    )
+    resized = img
+    if scale != 1.0:
+        resized = cv2.resize(
+            img,
+            None,
+            fx=scale,
+            fy=scale,
+            interpolation=cv2.INTER_CUBIC,
+        )
     raw, _ = _get_ocr()(resized)
     if not raw:
         return []
@@ -319,15 +321,18 @@ def _ocr_items(img: np.ndarray, scale: float = 1.5):
     return items
 
 
-def _save_debug_image(tag: str, img: np.ndarray) -> Optional[Path]:
-    try:
-        folder = Path("debug") / "minecraft"
-        folder.mkdir(parents=True, exist_ok=True)
-        path = folder / f"{tag}_{int(time.time())}.png"
-        cv2.imwrite(str(path), img)
-        return path
-    except OSError:
-        return None
+def _capture_ocr(
+    win,
+    scale: float,
+) -> tuple[list, object, str]:
+    img, atual = _capture_window_bgr(win)
+    items = _ocr_items(img, scale=scale)
+    joined = " ".join(
+        _normalize_text(text)
+        for _, text, score in items
+        if score >= 0.35
+    )
+    return items, atual, joined
 
 
 def _wait_for_text(
@@ -339,34 +344,22 @@ def _wait_for_text(
     deadline = time.perf_counter() + timeout
     atual = win
     last_joined = ""
-    last_img = None
     expected = [_normalize_text(text) for text in expected_substrings]
 
     while time.perf_counter() < deadline:
         try:
-            img, atual = _capture_window_bgr(atual)
-            last_img = img
-            items = _ocr_items(img)
-            joined = " ".join(
-                _normalize_text(text)
-                for _, text, score in items
-                if score >= 0.35
-            )
-            last_joined = joined
-            if any(text in joined for text in expected):
-                return items, atual
+            for scale in (1.0, 1.5):
+                items, atual, last_joined = _capture_ocr(atual, scale=scale)
+                if any(text in last_joined for text in expected):
+                    return items, atual
         except gw.PyGetWindowException:
             remaining = max(1.0, deadline - time.perf_counter())
             atual = _get_minecraft_window(timeout=remaining)
-        time.sleep(0.45)
+        time.sleep(0.15)
 
-    debug_path = None
-    if last_img is not None and debug_tag:
-        debug_path = _save_debug_image(debug_tag, last_img)
-    detail = f" Ultima captura: {debug_path}" if debug_path else ""
     raise MinecraftScreenTimeout(
         f"Timeout aguardando {expected_substrings}. Ultimo OCR ({debug_tag}): "
-        f"{last_joined!r}.{detail}"
+        f"{last_joined!r}."
     )
 
 
@@ -393,51 +386,43 @@ def _click_jogar_until_menu_changes(
     items: list,
     timeout: float = 15.0,
 ) -> object:
-    atual = _find_active_minecraft_window() or win
+    atual = _focus_minecraft_window(win)
     center = _find_text_center(atual, items, ["jogar", "jogue"])
     deadline = time.perf_counter() + timeout
-    img = None
     joined = ""
 
+    if center is not None:
+        _click_screen_pos(*center)
+    else:
+        atual = _rel_click(atual, 0.50, 0.50)
+
     while time.perf_counter() < deadline:
-        if center is not None:
-            _click_screen_pos(*center)
-        else:
-            atual = _rel_click(atual, 0.50, 0.50)
-
-        time.sleep(1.0)
-        img, atual = _capture_window_bgr(atual)
-        current_items = _ocr_items(img)
-        joined = " ".join(_normalize_text(text) for _, text, _ in current_items)
-
-        menu_markers = ("mundos", "criar novo mundo", "importar mundo", "servidor", "realms")
         main_menu_markers = ("opcoes", "vestuario", "perfil", "realms")
-        has_menu = any(marker in joined for marker in menu_markers)
-        has_main_menu = any(marker in joined for marker in main_menu_markers)
-        if has_menu and ("criar novo mundo" in joined or "mundos" in joined or "servidor" in joined):
-            return atual
-        if not has_main_menu:
-            center = _find_text_center(atual, current_items, ["jogar", "jogue"])
+        time.sleep(0.15)
+        for scale in (1.0, 1.5):
+            current_items, atual, joined = _capture_ocr(atual, scale=scale)
+            has_destination_menu = any(
+                marker in joined
+                for marker in ("criar novo mundo", "mundos", "servidor")
+            )
+            if has_destination_menu:
+                return atual
+            if scale == 1.5 and any(
+                marker in joined for marker in main_menu_markers
+            ):
+                center = _find_text_center(atual, current_items, ["jogar", "jogue"])
+                if center is not None:
+                    _click_screen_pos(*center)
 
-        cx = int(atual.left + atual.width * 0.50)
-        cy = int(atual.top + atual.height * 0.50)
-        pydirectinput.click(cx, cy)
-        time.sleep(0.35)
-        pydirectinput.press("enter")
-        time.sleep(0.6)
-        center = _find_text_center(atual, current_items, ["jogar", "jogue"])
-
-    if img is not None:
-        _save_debug_image("falha_jogar", img)
     raise MinecraftScreenTimeout(
         f"Nao saiu do menu principal apos clicar em Jogar. OCR: {joined!r}"
     )
 
 
-def _is_in_world_hud(img: np.ndarray) -> bool:
+def _is_in_world_hud(img: np.ndarray, scale: float = 1.5) -> bool:
     h, w, _ = img.shape
     center_crop = img[int(h * 0.42):int(h * 0.58), int(w * 0.35):int(w * 0.65)]
-    center_items = _ocr_items(center_crop)
+    center_items = _ocr_items(center_crop, scale=scale)
     center_text = " ".join(
         _normalize_text(text)
         for _, text, score in center_items
@@ -446,7 +431,7 @@ def _is_in_world_hud(img: np.ndarray) -> bool:
     if "carregando" in center_text or "modificado" in center_text:
         return False
 
-    full_items = _ocr_items(img)
+    full_items = _ocr_items(img, scale=scale)
     full_text = " ".join(
         _normalize_text(text)
         for _, text, score in full_items
@@ -478,14 +463,18 @@ def _wait_until_in_world(win, timeout: float) -> object:
     deadline = time.perf_counter() + timeout
     atual = win
     stable_detections = 0
-    last_img = None
-    time.sleep(1.5)
+    time.sleep(0.3)
 
     while time.perf_counter() < deadline:
         try:
             img, atual = _capture_window_bgr(atual)
-            last_img = img
-            if _is_in_world_hud(img):
+            quick_match = _is_in_world_hud(img, scale=1.0)
+            confirm_img, atual = _capture_window_bgr(atual)
+            careful_match = _is_in_world_hud(confirm_img, scale=1.5)
+
+            if quick_match and careful_match:
+                return atual
+            if careful_match:
                 stable_detections += 1
                 if stable_detections >= 2:
                     return atual
@@ -494,10 +483,8 @@ def _wait_until_in_world(win, timeout: float) -> object:
         except gw.PyGetWindowException:
             remaining = max(1.0, deadline - time.perf_counter())
             atual = _get_minecraft_window(timeout=remaining)
-        time.sleep(0.8)
+        time.sleep(0.2)
 
-    if last_img is not None:
-        _save_debug_image("timeout_mundo", last_img)
     raise MinecraftScreenTimeout("Timeout aguardando o mundo carregar.")
 
 
@@ -544,6 +531,7 @@ def _open_invite_from_social_panel(win, timeout: float = 15.0) -> object:
         win,
         [
             "continuar jogo",
+            "continuanjogo",
             "jogo pausado",
             "social",
             "convidar para jogar",
@@ -564,7 +552,7 @@ def _open_invite_from_social_panel(win, timeout: float = 15.0) -> object:
     if any(marker in normalized_text for marker in modal_markers):
         return atual
 
-    pause_markers = ("continuar jogo", "jogo pausado")
+    pause_markers = ("continuar jogo", "continuanjogo", "jogo pausado")
     if any(marker in normalized_text for marker in pause_markers):
         social_pos = _find_text_center(atual, items, ["social"])
         if social_pos is not None:
@@ -614,39 +602,40 @@ def _find_nick_checkbox(
     offset_x: int,
     min_similarity: float = 0.72,
 ) -> Optional[tuple[int, int, np.ndarray, object]]:
-    img, atual = _capture_window_bgr(win)
-    items = _ocr_items(img)
-
-    best_points = None
-    best_score = 0.0
-    best_text_score = 0.0
     normalized_nick = _normalize_text(nick)
 
-    for points, text, score in items:
-        normalized_text = _normalize_text(text)
-        if score < 0.35:
-            continue
-        similarity = _similarity(normalized_text, normalized_nick)
-        if normalized_nick in normalized_text:
-            similarity = max(similarity, 0.96)
-        if similarity > best_score:
-            best_score = similarity
-            best_text_score = score
-            best_points = points
+    for scale in (1.0, 1.5):
+        img, atual = _capture_window_bgr(win)
+        items = _ocr_items(img, scale=scale)
 
-    if not best_points or best_score < min_similarity or best_text_score < 0.35:
-        return None
+        best_points = None
+        best_score = 0.0
+        best_text_score = 0.0
+        for points, text, score in items:
+            normalized_text = _normalize_text(text)
+            if score < 0.35:
+                continue
+            similarity = _similarity(normalized_text, normalized_nick)
+            if normalized_nick in normalized_text:
+                similarity = max(similarity, 0.96)
+            if similarity > best_score:
+                best_score = similarity
+                best_text_score = score
+                best_points = points
 
-    xs = [point[0] for point in best_points]
-    ys = [point[1] for point in best_points]
-    x_min = min(xs)
-    y_center = int((min(ys) + max(ys)) / 2)
+        if best_points and best_score >= min_similarity and best_text_score >= 0.35:
+            xs = [point[0] for point in best_points]
+            ys = [point[1] for point in best_points]
+            x_min = min(xs)
+            y_center = int((min(ys) + max(ys)) / 2)
 
-    local_x = max(10, int(x_min - offset_x))
-    local_y = y_center
-    screen_x = int(atual.left + local_x)
-    screen_y = int(atual.top + local_y)
-    return screen_x, screen_y, img, atual
+            local_x = max(10, int(x_min - offset_x))
+            local_y = y_center
+            screen_x = int(atual.left + local_x)
+            screen_y = int(atual.top + local_y)
+            return screen_x, screen_y, img, atual
+
+    return None
 
 
 def _square_patch(
@@ -667,19 +656,28 @@ def _square_patch(
 
 def _wait_for_send_button(win, timeout: float) -> tuple[Optional[tuple[int, int]], object]:
     try:
-        _, atual = _wait_for_text(
+        items, atual = _wait_for_text(
             win,
             ["1", "convite", "conite", "conuite", "envia", "enwiar", "enviar"],
             timeout=timeout,
             debug_tag="botao_envio",
         )
     except MinecraftScreenTimeout:
+        items = []
         atual = win
 
-    img, atual = _capture_window_bgr(atual)
-    items = _ocr_items(img)
-    send_pos = _find_send_button_center(atual, items, img)
-    return send_pos, atual
+    send_pos = _find_send_button_center(atual, items)
+    if send_pos is not None:
+        return send_pos, atual
+
+    for scale in (1.0, 1.5):
+        img, atual = _capture_window_bgr(atual)
+        items = _ocr_items(img, scale=scale)
+        send_pos = _find_send_button_center(atual, items, img)
+        if send_pos is not None:
+            return send_pos, atual
+
+    return None, atual
 
 
 def _find_send_button_center(
@@ -790,17 +788,6 @@ def _find_send_button_center(
     return None
 
 
-def _scroll_invite_list(atual) -> object:
-    pydirectinput.moveTo(
-        int(atual.left + atual.width * 0.50),
-        int(atual.top + atual.height * 0.55),
-    )
-    time.sleep(0.10)
-    _scroll_wheel(-480)
-    time.sleep(0.35)
-    return _capture_window_bgr(atual)[1]
-
-
 def _select_only_target_user(win, cfg: InviteConfig) -> None:
     atual = _open_invite_modal(win, timeout=cfg.modal_timeout)
     _select_target_user_in_modal(atual, cfg)
@@ -815,13 +802,10 @@ def _select_target_user_in_modal(win, cfg: InviteConfig) -> None:
         cfg.min_nick_similarity,
     )
 
-    for attempt in range(cfg.max_scroll_attempts):
+    for _ in range(cfg.max_scroll_attempts):
         if found is not None:
             break
-        if attempt >= cfg.max_scroll_attempts // 2:
-            _press_arrow_scroll("down", presses=4)
-        else:
-            atual = _scroll_invite_list(atual)
+        _press_arrow_scroll("down", presses=4)
         time.sleep(0.30)
         found = _find_nick_checkbox(
             atual,
@@ -879,30 +863,31 @@ def invite_from_social_panel_sync(cfg: InviteConfig) -> str:
 
 
 def _find_world_row(win, world_name: str) -> Optional[tuple[int, int]]:
-    img, atual = _capture_window_bgr(win)
-    items = _ocr_items(img)
     normalized_world = _normalize_text(world_name)
 
-    best_pos = None
-    best_score = 0.0
-    for points, text, score in items:
-        normalized_text = _normalize_text(text)
-        if score < 0.35:
-            continue
-        similarity = _similarity(normalized_text, normalized_world)
-        if normalized_world in normalized_text:
-            similarity = max(similarity, 0.96)
-        if similarity > best_score:
-            best_score = similarity
-            xs = [point[0] for point in points]
-            ys = [point[1] for point in points]
-            best_pos = (
-                int(atual.left + (min(xs) + max(xs)) / 2),
-                int(atual.top + (min(ys) + max(ys)) / 2),
-            )
+    for scale in (1.0, 1.5):
+        img, atual = _capture_window_bgr(win)
+        items = _ocr_items(img, scale=scale)
+        best_pos = None
+        best_score = 0.0
+        for points, text, score in items:
+            normalized_text = _normalize_text(text)
+            if score < 0.35:
+                continue
+            similarity = _similarity(normalized_text, normalized_world)
+            if normalized_world in normalized_text:
+                similarity = max(similarity, 0.96)
+            if similarity > best_score:
+                best_score = similarity
+                xs = [point[0] for point in points]
+                ys = [point[1] for point in points]
+                best_pos = (
+                    int(atual.left + (min(xs) + max(xs)) / 2),
+                    int(atual.top + (min(ys) + max(ys)) / 2),
+                )
 
-    if best_pos is not None and best_score >= 0.72:
-        return best_pos
+        if best_pos is not None and best_score >= 0.72:
+            return best_pos
     return None
 
 
