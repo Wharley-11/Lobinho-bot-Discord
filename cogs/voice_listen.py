@@ -12,7 +12,8 @@ from davey import MediaType
 from discord.ext import commands, voice_recv
 from discord.ext.voice_recv.opus import PacketDecoder, VoiceData
 
-from core.config import LLM_MAX_HISTORY_TURNS
+from core.config import LLM_MAX_HISTORY_TURNS, VOICE_CHANNEL_ID
+from services.cog_command_error import cog_command_error as handle_cog_command_error
 from services.llm import FALLBACK_REPLIES, RATE_LIMIT_REPLY, stream_voice_reply
 from services.stt import PCM_FRAME_BYTES, pcm_rms, transcribe_pcm
 
@@ -30,6 +31,10 @@ SILENCE_FLUSH_SEC = 0.55
 MIN_PCM_BYTES = 48000 * 2 * 2 // 2  # ~0.5s de PCM 48kHz stereo 16-bit
 MIN_RMS_THRESHOLD = 350
 
+def channel_command():
+    async def predicate(ctx: commands.Context) -> bool:
+        return ctx.channel.id == VOICE_CHANNEL_ID
+    return commands.check(predicate)
 
 @dataclass
 class SpeakerBuffer:
@@ -184,6 +189,20 @@ class VoiceListenCog(commands.Cog):
         self._speaking_guilds: set[int] = set()
         self._histories: dict[int, list[dict[str, str]]] = {}
 
+    async def cog_command_error(
+        self,
+        ctx: commands.Context,
+        error: commands.CommandError,
+    ) -> None:
+        if await handle_cog_command_error(ctx, error, VOICE_CHANNEL_ID):
+            return
+        logger.error(
+            "Erro no comando %s: %s",
+            ctx.command,
+            error,
+            exc_info=(type(error), error, error.__traceback__),
+        )
+
     def _get_voice_cog(self):
         return self.bot.get_cog("VoiceCog")
 
@@ -231,6 +250,7 @@ class VoiceListenCog(commands.Cog):
             del hist[:-max_msgs]
 
     @commands.command(name="invite_ia")
+    @channel_command()
     async def invite_ia_cmd(self, ctx: commands.Context):
         if ctx.guild is None or not isinstance(ctx.author, discord.Member):
             return

@@ -1,6 +1,9 @@
+import asyncio
 from types import SimpleNamespace
-from unittest.mock import Mock, call, patch
+from typing import cast
+from unittest.mock import AsyncMock, Mock, call, patch
 
+import discord
 import pytest
 
 from services.server_actions import (
@@ -11,7 +14,10 @@ from services.server_actions import (
     _click_screen_pos,
     _select_target_user_in_modal,
     _wait_for_text,
+    invite_server,
+    start_server,
 )
+from cogs.servidor import RetryInviteView, Servidor
 
 
 def test_social_panel_accepts_ocr_without_space_in_continuar_jogo():
@@ -78,6 +84,79 @@ def test_wait_for_text_retries_with_careful_capture_after_fast_miss():
     ]
 
 
+def test_wait_for_text_presses_escape_and_returns_when_screen_appears():
+    class FakeClock:
+        current = 0.0
+
+        def perf_counter(self):
+            return self.current
+
+        def sleep(self, seconds):
+            self.current += seconds
+
+    win = object()
+    miss = ([], win, "outra tela")
+    match = ([(None, "Continuar jogo", 0.9)], win, "continuar jogo")
+    clock = FakeClock()
+
+    with (
+        patch(
+            "services.server_actions.time",
+            SimpleNamespace(
+                perf_counter=clock.perf_counter,
+                sleep=clock.sleep,
+            ),
+        ),
+        patch(
+            "services.server_actions._capture_ocr",
+            side_effect=[miss, miss, miss, miss, match],
+        ),
+        patch("services.server_actions.pydirectinput.press") as press,
+    ):
+        items, result_window = _wait_for_text(
+            win,
+            ["continuar jogo"],
+            timeout=0.2,
+        )
+
+    assert items == match[0]
+    assert result_window is win
+    press.assert_called_once_with("esc")
+
+
+def test_wait_for_text_stops_after_five_escape_attempts():
+    class FakeClock:
+        current = 0.0
+
+        def perf_counter(self):
+            return self.current
+
+        def sleep(self, seconds):
+            self.current += seconds
+
+    win = object()
+    clock = FakeClock()
+
+    with (
+        patch(
+            "services.server_actions.time",
+            SimpleNamespace(
+                perf_counter=clock.perf_counter,
+                sleep=clock.sleep,
+            ),
+        ),
+        patch(
+            "services.server_actions._capture_ocr",
+            return_value=([], win, "tela nao reconhecida"),
+        ),
+        patch("services.server_actions.pydirectinput.press") as press,
+        pytest.raises(MinecraftScreenTimeout, match="apos 5 tentativas com Esc"),
+    ):
+        _wait_for_text(win, ["continuar jogo"], timeout=0.2)
+
+    assert press.call_count == 5
+
+
 def test_screen_timeout_does_not_write_debug_screenshot():
     win = object()
 
@@ -96,7 +175,13 @@ def test_screen_timeout_does_not_write_debug_screenshot():
         patch("services.server_actions.cv2.imwrite") as imwrite,
         pytest.raises(MinecraftScreenTimeout),
     ):
-        _wait_for_text(win, ["continuar jogo"], timeout=1.0, debug_tag="test")
+        _wait_for_text(
+            win,
+            ["continuar jogo"],
+            timeout=1.0,
+            debug_tag="test",
+            escape_retries=0,
+        )
 
     imwrite.assert_not_called()
 
@@ -134,3 +219,170 @@ def test_missing_target_uses_only_arrow_navigation():
         call("down", presses=4),
         call("down", presses=4),
     ]
+
+
+def test_invite_timeout_offers_retry_with_original_username():
+    async def run_test():
+        interaction = cast(
+            discord.Interaction,
+            SimpleNamespace(user=SimpleNamespace(id=42)),
+        )
+        servidor = Servidor(SimpleNamespace())
+        with (
+            patch(
+                "cogs.servidor.server_actions.invite_server",
+                new_callable=AsyncMock,
+                side_effect=MinecraftScreenTimeout("screen not found"),
+            ),
+            patch.object(
+                servidor,
+                "_notificar_solicitante",
+                new_callable=AsyncMock,
+            ) as notify,
+        ):
+            result = await servidor.convidar("TaubeG", interaction=interaction)
+
+        assert result is None
+        view = notify.await_args.kwargs["view"]
+        assert isinstance(view, RetryInviteView)
+        assert view.nome == "TaubeG"
+        assert view.author_id == 42
+
+    asyncio.run(run_test())
+
+
+def test_notificar_solicitante_omits_none_view():
+    async def run_test():
+        interaction = SimpleNamespace(followup=SimpleNamespace(send=AsyncMock()))
+        requester = SimpleNamespace(send=AsyncMock())
+        servidor = Servidor(SimpleNamespace())
+
+        await servidor._notificar_solicitante("Mensagem", interaction, requester)
+        interaction.followup.send.assert_awaited_once_with(
+            "Mensagem",
+            ephemeral=True,
+        )
+
+        await servidor._notificar_solicitante("Mensagem", None, requester)
+        requester.send.assert_awaited_once_with("Mensagem")
+
+    asyncio.run(run_test())
+
+
+def test_retry_button_reuses_username():
+    async def run_test():
+        servidor = SimpleNamespace(convidar=AsyncMock(return_value="Convite enviado."))
+        interaction = SimpleNamespace(
+            user=SimpleNamespace(id=42),
+            response=SimpleNamespace(edit_message=AsyncMock()),
+            followup=SimpleNamespace(send=AsyncMock()),
+        )
+        view = RetryInviteView(servidor, "TaubeG", author_id=42)
+        retry_button = next(
+            button for button in view.children
+            if button.label == "Tentar novamente"
+        )
+
+        await retry_button.callback(interaction)
+
+        servidor.convidar.assert_awaited_once_with(
+            "TaubeG",
+            interaction=interaction,
+            already_confirmed=True,
+        )
+        interaction.followup.send.assert_awaited_once_with(
+            "Convite enviado.",
+            ephemeral=True,
+        )
+
+    asyncio.run(run_test())
+
+
+def test_dm_retry_reuses_username_without_reasking_confirmation():
+    async def run_test():
+        requester = SimpleNamespace(send=AsyncMock())
+        servidor = SimpleNamespace(convidar=AsyncMock(return_value="Convite enviado."))
+        interaction = SimpleNamespace(
+            user=SimpleNamespace(id=42),
+            response=SimpleNamespace(edit_message=AsyncMock()),
+        )
+        view = RetryInviteView(
+            servidor,
+            "TaubeG",
+            author_id=42,
+            requester=requester,
+        )
+        retry_button = next(
+            button for button in view.children
+            if button.label == "Tentar novamente"
+        )
+
+        await retry_button.callback(interaction)
+
+        servidor.convidar.assert_awaited_once_with(
+            "TaubeG",
+            requester=requester,
+            already_confirmed=True,
+        )
+        requester.send.assert_awaited_once_with("Convite enviado.")
+
+    asyncio.run(run_test())
+
+
+def test_start_server_requests_approval_before_automation():
+    async def run_test():
+        with (
+            patch(
+                "services.server_actions._confirm_invite_request_sync",
+                return_value=True,
+            ) as confirm,
+            patch(
+                "services.server_actions.open_world_and_invite_sync",
+                return_value="Servidor iniciado.",
+            ) as start,
+        ):
+            result = await start_server("Alex")
+
+        assert result == "Servidor iniciado."
+        confirm.assert_called_once_with(15.0)
+        assert start.call_args.args[0].target_nick == "Alex"
+
+    asyncio.run(run_test())
+
+
+def test_start_server_does_not_run_automation_when_approval_is_denied():
+    async def run_test():
+        with (
+            patch(
+                "services.server_actions._confirm_invite_request_sync",
+                return_value=False,
+            ) as confirm,
+            patch("services.server_actions.open_world_and_invite_sync") as start,
+        ):
+            result = await start_server("Alex")
+
+        assert result == "Pedido negado pelo dono(a) do servidor."
+        confirm.assert_called_once_with(15.0)
+        start.assert_not_called()
+
+    asyncio.run(run_test())
+
+
+def test_invite_server_uses_same_approval_timeout():
+    async def run_test():
+        with (
+            patch(
+                "services.server_actions._confirm_invite_request_sync",
+                return_value=True,
+            ) as confirm,
+            patch(
+                "services.server_actions.invite_from_social_panel_sync",
+                return_value="Convite enviado.",
+            ),
+        ):
+            result = await invite_server("Alex")
+
+        assert result == "Convite enviado."
+        confirm.assert_called_once_with(15.0)
+
+    asyncio.run(run_test())

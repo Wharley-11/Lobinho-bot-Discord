@@ -6,11 +6,16 @@ from typing import Optional
 import discord
 from discord.ext import commands
 
-from core.config import LLM_MAX_HISTORY_TURNS
+from core.config import LLM_MAX_HISTORY_TURNS, VOICE_CHANNEL_ID
+from services.cog_command_error import cog_command_error as handle_cog_command_error
 from services.llm import generate_voice_reply
 
 logger = logging.getLogger(__name__)
 
+def channel_command():
+    async def predicate(ctx: commands.Context) -> bool:
+        return ctx.channel.id == VOICE_CHANNEL_ID
+    return commands.check(predicate)
 
 class VoiceChatCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
@@ -32,6 +37,7 @@ class VoiceChatCog(commands.Cog):
 
     @commands.command(name="ia")
     @commands.cooldown(1, 4.0, commands.BucketType.user)
+    @channel_command()
     async def ia_cmd(self, ctx: commands.Context, *, pergunta: str):
         if ctx.guild is None:
             return
@@ -57,14 +63,25 @@ class VoiceChatCog(commands.Cog):
         if not ok:
             await ctx.reply("Canal de voz não encontrado.")
 
-    @ia_cmd.error
-    async def ia_cmd_error(self, ctx: commands.Context, error: commands.CommandError):
+    async def cog_command_error(
+        self,
+        ctx: commands.Context,
+        error: commands.CommandError,
+    ) -> None:
+        if await handle_cog_command_error(ctx, error, VOICE_CHANNEL_ID):
+            return
         if isinstance(error, commands.CommandOnCooldown):
             await ctx.reply(f"Calma aí, espera {error.retry_after:.1f}s pra perguntar de novo.")
             return
-        logger.exception("Erro no comando !ia", exc_info=error)
+        logger.error(
+            "Erro no comando %s: %s",
+            ctx.command,
+            error,
+            exc_info=(type(error), error, error.__traceback__),
+        )
 
     @commands.command(name="limparia")
+    @channel_command()
     async def limpar_ia_cmd(self, ctx: commands.Context):
         if ctx.guild is None:
             return

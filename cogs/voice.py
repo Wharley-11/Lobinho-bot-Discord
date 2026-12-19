@@ -8,12 +8,18 @@ from typing import Optional
 import discord
 from discord.ext import commands
 
-from core.config import GERAL_CALL_ID, IDLE_TIMEOUT_SECONDS, TTS_BACKEND
+from core.config import GERAL_CALL_ID, IDLE_TIMEOUT_SECONDS, TTS_BACKEND, VOICE_CHANNEL_ID
+from services.cog_command_error import cog_command_error as handle_cog_command_error
 from services.tts import synthesize_to_temp, warm_up
 
 logger = logging.getLogger(__name__)
 _STREAM_END = object()
 
+
+def channel_command():
+    async def predicate(ctx: commands.Context) -> bool:
+        return ctx.channel.id == VOICE_CHANNEL_ID
+    return commands.check(predicate)
 
 def _remove_temp_audio(audio_path: Path) -> None:
     try:
@@ -247,7 +253,22 @@ class VoiceCog(commands.Cog):
         if isinstance(vc, discord.VoiceClient) and vc.is_connected():
             await vc.disconnect()
 
+    async def cog_command_error(
+        self,
+        ctx: commands.Context,
+        error: commands.CommandError,
+    ) -> None:
+        if await handle_cog_command_error(ctx, error, VOICE_CHANNEL_ID):
+            return
+        logger.error(
+            "Erro no comando %s: %s",
+            ctx.command,
+            error,
+            exc_info=(type(error), error, error.__traceback__),
+        )
+
     @commands.command(name="falar")
+    @channel_command()
     async def falar_cmd(self, ctx: commands.Context, *, frase: str):
         if ctx.guild is None:
             return
@@ -256,6 +277,7 @@ class VoiceCog(commands.Cog):
             await ctx.reply("Canal de voz geral não encontrado.")
 
     @commands.command(name="saircall")
+    @channel_command()
     async def sair_call_cmd(self, ctx: commands.Context):
         if ctx.guild is None:
             return

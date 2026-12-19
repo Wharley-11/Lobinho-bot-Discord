@@ -19,6 +19,10 @@ log = logging.getLogger("bot.servidor")
 
 MSG_OCUPADO = "Já existe uma operação em andamento."
 MSG_SEM_PERMISSAO = "Você não tem permissão para usar este comando."
+MSG_TENTAR_CONVITE_NOVAMENTE = (
+    "Não foi possível encontrar a tela desejada após cinco tentativas. "
+    "Tente novamente ou cancele."
+)
 
 
 class Servidor(commands.Cog):
@@ -34,7 +38,12 @@ class Servidor(commands.Cog):
     # Operações: usadas pelos comandos e pelos botões do painel.
     # Todas devolvem o texto que deve ser enviado ao usuário.
 
-    async def _executar(self, acao: Callable[[], Awaitable[str]]) -> str:
+    async def _executar(
+        self,
+        acao: Callable[[], Awaitable[str]],
+        *,
+        propagar_timeout_tela: bool = False,
+    ) -> str:
         """Executa a ação e traduz os erros conhecidos em mensagens."""
         try:
             return await acao()
@@ -42,6 +51,8 @@ class Servidor(commands.Cog):
             return f"Não foi possível enviar o convite: {exc}"
         except MinecraftScreenTimeout as exc:
             log.warning("Timeout na automação: %s", exc)
+            if propagar_timeout_tela:
+                raise
             return (
                 "Uma tela do Minecraft não apareceu a tempo. "
                 "Confira se o jogo está aberto e tente novamente."
@@ -58,11 +69,19 @@ class Servidor(commands.Cog):
             log.exception("Erro inesperado ao executar a ação")
             return "Ocorreu um erro. Veja os logs do bot."
 
-    async def _executar_exclusivo(self, acao: Callable[[], Awaitable[str]]) -> str:
+    async def _executar_exclusivo(
+        self,
+        acao: Callable[[], Awaitable[str]],
+        *,
+        propagar_timeout_tela: bool = False,
+    ) -> str:
         if self._lock.locked():
             return MSG_OCUPADO
         async with self._lock:
-            return await self._executar(acao)
+            return await self._executar(
+                acao,
+                propagar_timeout_tela=propagar_timeout_tela,
+            )
 
     async def iniciar(self, nome: str) -> str:
         async def acao() -> str:
@@ -77,16 +96,27 @@ class Servidor(commands.Cog):
         mensagem: str,
         interaction: Optional[discord.Interaction],
         requester: Optional[discord.abc.User],
+        view: Optional[discord.ui.View] = None,
     ) -> None:
         if interaction is not None:
-            await interaction.followup.send(mensagem, ephemeral=True)
+            if view is None:
+                await interaction.followup.send(mensagem, ephemeral=True)
+                return
+            await interaction.followup.send(
+                mensagem,
+                ephemeral=True,
+                view=view,
+            )
             return
         if requester is None:
             raise MinecraftAutomationError(
                 "Nao foi possivel identificar quem solicitou o convite."
             )
         try:
-            await requester.send(mensagem)
+            if view is None:
+                await requester.send(mensagem)
+            else:
+                await requester.send(mensagem, view=view)
         except discord.Forbidden as exc:
             raise MinecraftAutomationError(
                 "Ative mensagens diretas do servidor para receber o andamento do convite."
@@ -97,7 +127,9 @@ class Servidor(commands.Cog):
         nome: str,
         interaction: Optional[discord.Interaction] = None,
         requester: Optional[discord.abc.User] = None,
-    ) -> str:
+        *,
+        already_confirmed: bool = False,
+    ) -> Optional[str]:
         async def aguardando() -> None:
             await self._notificar_solicitante(
                 "Aguardando resposta do Mestre...",
@@ -112,13 +144,38 @@ class Servidor(commands.Cog):
                 requester,
             )
 
-        return await self._executar_exclusivo(
-            lambda: server_actions.invite_server(
-                nome,
-                on_waiting=aguardando,
-                on_confirmed=confirmado,
+        try:
+            return await self._executar_exclusivo(
+                lambda: server_actions.invite_server(
+                    nome,
+                    on_waiting=aguardando,
+                    on_confirmed=confirmado,
+                    already_confirmed=already_confirmed,
+                ),
+                propagar_timeout_tela=True,
             )
-        )
+        except MinecraftScreenTimeout:
+            author_id = (
+                interaction.user.id if interaction is not None
+                else requester.id if requester is not None
+                else None
+            )
+            if author_id is None:
+                raise MinecraftAutomationError(
+                    "Nao foi possivel identificar quem solicitou o convite."
+                )
+            await self._notificar_solicitante(
+                MSG_TENTAR_CONVITE_NOVAMENTE,
+                interaction,
+                requester,
+                view=RetryInviteView(
+                    self,
+                    nome,
+                    author_id,
+                    requester=requester,
+                ),
+            )
+            return None
 
     async def desligar(self) -> str:
         return await self._executar_exclusivo(server_actions.delete_server)
@@ -147,17 +204,19 @@ class Servidor(commands.Cog):
         if ctx.interaction is not None:
             await ctx.interaction.response.defer(thinking=True, ephemeral=True)
             resultado = await self.convidar(nome, interaction=ctx.interaction)
-            await ctx.interaction.followup.send(resultado, ephemeral=True)
+            if resultado is not None:
+                await ctx.interaction.followup.send(resultado, ephemeral=True)
             return
 
         resultado = await self.convidar(nome, requester=ctx.author)
-        try:
-            await ctx.author.send(resultado)
-        except discord.Forbidden:
-            log.warning(
-                "Nao foi possivel enviar o resultado do convite por DM ao usuario %s",
-                ctx.author.id,
-            )
+        if resultado is not None:
+            try:
+                await ctx.author.send(resultado)
+            except discord.Forbidden:
+                log.warning(
+                    "Nao foi possivel enviar o resultado do convite por DM ao usuario %s",
+                    ctx.author.id,
+                )
 
     @commands.hybrid_command(
         name="dell_server",
@@ -195,6 +254,69 @@ class Servidor(commands.Cog):
             await ctx.send(f"Uso correto: !{ctx.command.name} <nome>")
         else:
             raise error
+
+
+class RetryInviteView(discord.ui.View):
+    def __init__(
+        self,
+        servidor: Servidor,
+        nome: str,
+        author_id: int,
+        requester: Optional[discord.abc.User] = None,
+    ) -> None:
+        super().__init__(timeout=300)
+        self.servidor = servidor
+        self.nome = nome
+        self.author_id = author_id
+        self.requester = requester
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id == self.author_id:
+            return True
+        await interaction.response.send_message(
+            "Apenas quem solicitou o convite pode usar estes botões.",
+            ephemeral=True,
+        )
+        return False
+
+    @discord.ui.button(label="Tentar novamente", style=discord.ButtonStyle.primary)
+    async def tentar_novamente(
+        self,
+        interaction: discord.Interaction,
+        _button: discord.ui.Button,
+    ) -> None:
+        await interaction.response.edit_message(
+            content="Tentando novamente...",
+            view=None,
+        )
+        if self.requester is not None:
+            resultado = await self.servidor.convidar(
+                self.nome,
+                requester=self.requester,
+                already_confirmed=True,
+            )
+            if resultado is not None:
+                await self.requester.send(resultado)
+            return
+
+        resultado = await self.servidor.convidar(
+            self.nome,
+            interaction=interaction,
+            already_confirmed=True,
+        )
+        if resultado is not None:
+            await interaction.followup.send(resultado, ephemeral=True)
+
+    @discord.ui.button(label="Cancelar", style=discord.ButtonStyle.secondary)
+    async def cancelar(
+        self,
+        interaction: discord.Interaction,
+        _button: discord.ui.Button,
+    ) -> None:
+        await interaction.response.edit_message(
+            content="Convite cancelado.",
+            view=None,
+        )
 
 
 async def setup(bot: commands.Bot) -> None:

@@ -1,7 +1,7 @@
 """Painel interativo do servidor: embed, botões e janelas de texto."""
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Awaitable, Callable
+from typing import TYPE_CHECKING, Awaitable, Callable, Optional
 
 import discord
 
@@ -39,7 +39,7 @@ class NomeModal(discord.ui.Modal):
     def __init__(
         self,
         titulo: str,
-        acao: Callable[[str, discord.Interaction], Awaitable[str]],
+        acao: Callable[[str, discord.Interaction], Awaitable[Optional[str]]],
     ) -> None:
         super().__init__(title=titulo)
         self._acao = acao
@@ -48,7 +48,8 @@ class NomeModal(discord.ui.Modal):
         # Responde logo para não estourar o limite de 3 segundos do Discord
         await interaction.response.defer(thinking=True, ephemeral=True)
         resultado = await self._acao(self.nome.value.strip(), interaction)
-        await interaction.followup.send(resultado, ephemeral=True)
+        if resultado is not None:
+            await interaction.followup.send(resultado, ephemeral=True)
 
 
 class ConfirmarDesligar(discord.ui.View):

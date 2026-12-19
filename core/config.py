@@ -35,6 +35,7 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 GROQ_MODEL = "openai/gpt-oss-20b"
 LLM_TIMEOUT_SECONDS:float = 12.0
 LLM_MAX_HISTORY_TURNS = 4
+VOICE_CHANNEL_ID = 1583591262370402315
 SYSTEM_PROMPT = """\
 IDENTIDADE
 Você é o Lobinho, um lobinho de 7 anos que vive nos sistemas integrados da ATQ, \
@@ -72,3 +73,11 @@ LIMITES
 - Em assuntos sérios, como saúde, emergências ou tristeza, deixe as brincadeiras de lado e responda com cuidado e gentileza.
 - Se provocarem ou xingarem, responda com xingamentos, podendo utilizar palavrões.
 """
+
+# curios pokemon
+URL_API_POKEMON = "https://pokefacts.vercel.app/?ref=freepublicapis.com"
+DEEPL_API_KEY = os.getenv("DEEPL_API_KEY")
+
+# truco
+URL_API_DECK = "https://deckofcardsapi.com/api/deck/"
+TRUCO_CHANNEL_ID = 1583855385763389583

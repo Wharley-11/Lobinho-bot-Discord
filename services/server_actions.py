@@ -19,10 +19,13 @@ from rapidocr_onnxruntime import RapidOCR
 
 pydirectinput.PAUSE = 0.04
 _ocr: Optional[RapidOCR] = None
+SCREEN_RECOVERY_ESC_LIMIT = 5
 MINECRAFT_ALREADY_RUNNING_MESSAGE = (
     "Server do Minecraft já está em execução! Faça um pedido de convite "
     "invés de iniciar o server."
 )
+REQUEST_DENIED_MESSAGE = "Pedido negado pelo dono(a) do servidor."
+REQUEST_CONFIRMATION_TIMEOUT = 15.0
 
 
 class MinecraftAutomationError(RuntimeError):
@@ -88,6 +91,12 @@ def _validate_nick(nick: str) -> str:
 async def start_server(nome: str) -> str:
     """Abre o mundo configurado e envia um convite para o usuario informado."""
     nick = _validate_nick(nome)
+    confirmed = await asyncio.to_thread(
+        _confirm_invite_request_sync,
+        REQUEST_CONFIRMATION_TIMEOUT,
+    )
+    if not confirmed:
+        return REQUEST_DENIED_MESSAGE
     cfg = InviteConfig(target_nick=nick)
     return await asyncio.to_thread(open_world_and_invite_sync, cfg)
 
@@ -96,15 +105,21 @@ async def invite_server(
     nome: str,
     on_waiting: Optional[Callable[[], Awaitable[None]]] = None,
     on_confirmed: Optional[Callable[[], Awaitable[None]]] = None,
+    *,
+    already_confirmed: bool = False,
 ) -> str:
     """Solicita confirmacao local e envia o convite pelo painel Social."""
     nick = _validate_nick(nome)
     cfg = InviteConfig(target_nick=nick)
     if on_waiting is not None:
         await on_waiting()
-    confirmed = await asyncio.to_thread(_confirm_invite_request_sync, 5.0)
-    if not confirmed:
-        return "Pedido negado pelo dono(a) do servidor."
+    if not already_confirmed:
+        confirmed = await asyncio.to_thread(
+            _confirm_invite_request_sync,
+            REQUEST_CONFIRMATION_TIMEOUT,
+        )
+        if not confirmed:
+            return REQUEST_DENIED_MESSAGE
     if on_confirmed is not None:
         await on_confirmed()
     return await asyncio.to_thread(invite_from_social_panel_sync, cfg)
@@ -138,7 +153,7 @@ def _minecraft_is_running_sync() -> bool:
     return _find_minecraft_window() is not None
 
 
-def _confirm_invite_request_sync(timeout_seconds: float = 5.0) -> bool:
+def _confirm_invite_request_sync(timeout_seconds: float = 15.0) -> bool:
     _validate_platform()
     import winsound
 
@@ -340,26 +355,39 @@ def _wait_for_text(
     expected_substrings: list[str],
     timeout: float,
     debug_tag: str = "",
+    escape_retries: int = SCREEN_RECOVERY_ESC_LIMIT,
 ) -> tuple[list, object]:
-    deadline = time.perf_counter() + timeout
+    """Aguarda a tela e tenta recuperá-la com Esc até o limite configurado."""
     atual = win
     last_joined = ""
     expected = [_normalize_text(text) for text in expected_substrings]
+    escape_count = 0
+    scan_timeout = timeout
 
-    while time.perf_counter() < deadline:
-        try:
-            for scale in (1.0, 1.5):
-                items, atual, last_joined = _capture_ocr(atual, scale=scale)
-                if any(text in last_joined for text in expected):
-                    return items, atual
-        except gw.PyGetWindowException:
-            remaining = max(1.0, deadline - time.perf_counter())
-            atual = _get_minecraft_window(timeout=remaining)
-        time.sleep(0.15)
+    while True:
+        deadline = time.perf_counter() + scan_timeout
+        while time.perf_counter() < deadline:
+            try:
+                for scale in (1.0, 1.5):
+                    items, atual, last_joined = _capture_ocr(atual, scale=scale)
+                    if any(text in last_joined for text in expected):
+                        return items, atual
+            except gw.PyGetWindowException:
+                remaining = max(1.0, deadline - time.perf_counter())
+                atual = _get_minecraft_window(timeout=remaining)
+            time.sleep(0.15)
+
+        if escape_count >= escape_retries:
+            break
+        escape_count += 1
+        pydirectinput.press("esc")
+        time.sleep(0.3)
+        if escape_count == escape_retries:
+            scan_timeout = min(timeout, 2.0)
 
     raise MinecraftScreenTimeout(
-        f"Timeout aguardando {expected_substrings}. Ultimo OCR ({debug_tag}): "
-        f"{last_joined!r}."
+        f"Timeout aguardando {expected_substrings} apos {escape_count} "
+        f"tentativas com Esc. Ultimo OCR ({debug_tag}): {last_joined!r}."
     )
 
 
@@ -661,6 +689,7 @@ def _wait_for_send_button(win, timeout: float) -> tuple[Optional[tuple[int, int]
             ["1", "convite", "conite", "conuite", "envia", "enwiar", "enviar"],
             timeout=timeout,
             debug_tag="botao_envio",
+            escape_retries=0,
         )
     except MinecraftScreenTimeout:
         items = []
