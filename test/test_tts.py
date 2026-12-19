@@ -62,6 +62,16 @@ def test_piper_voice_is_loaded_once_and_cached_by_paths(tmp_path: Path, monkeypa
     )
 
 
+def test_piper_warm_up_loads_the_cached_model(monkeypatch):
+    get_voice = Mock(return_value=object())
+    monkeypatch.setattr(tts, "TTS_BACKEND", "piper")
+    monkeypatch.setattr(tts, "_get_piper_voice", get_voice)
+
+    tts.warm_up()
+
+    get_voice.assert_called_once_with()
+
+
 def test_missing_piper_model_has_clear_error(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(tts, "PIPER_MODEL_PATH", str(tmp_path / "missing.onnx"))
     monkeypatch.setattr(

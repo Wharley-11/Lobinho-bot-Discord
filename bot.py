@@ -12,6 +12,8 @@ EXTENSOES = [
     "cogs.servidor",
     "cogs.welcome",
     "cogs.voice",
+    "cogs.voice_chat",
+    "cogs.voice_listen",
 ]
 
 

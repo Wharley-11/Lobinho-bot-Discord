@@ -1,12 +1,25 @@
 import asyncio
+import logging
+import time
+from collections.abc import AsyncIterable
 from pathlib import Path
 from typing import Optional
 
 import discord
 from discord.ext import commands
 
-from core.config import GERAL_CALL_ID, IDLE_TIMEOUT_SECONDS
-from services.tts import synthesize_to_temp
+from core.config import GERAL_CALL_ID, IDLE_TIMEOUT_SECONDS, TTS_BACKEND
+from services.tts import synthesize_to_temp, warm_up
+
+logger = logging.getLogger(__name__)
+_STREAM_END = object()
+
+
+def _remove_temp_audio(audio_path: Path) -> None:
+    try:
+        audio_path.unlink()
+    except FileNotFoundError:
+        pass
 
 
 class VoiceCog(commands.Cog):
@@ -81,6 +94,27 @@ class VoiceCog(commands.Cog):
         if not clean_text:
             return False
 
+        async def text_chunks():
+            yield clean_text
+
+        return await self.speak_stream(
+            guild,
+            text_chunks(),
+            channel_id=channel_id,
+            lang=lang,
+            ffmpeg_executable=ffmpeg_executable,
+        )
+
+    async def speak_stream(
+        self,
+        guild: discord.Guild,
+        text_chunks: AsyncIterable[str],
+        *,
+        channel_id: Optional[int] = None,
+        lang: str = "pt",
+        ffmpeg_executable: str = "ffmpeg",
+    ) -> bool:
+        """Sintetiza e reproduz frases em sequência enquanto o texto ainda é gerado."""
         channel = await self._resolve_voice_channel(guild, channel_id)
         if channel is None:
             return False
@@ -88,41 +122,124 @@ class VoiceCog(commands.Cog):
         async with self._get_guild_lock(guild.id):
             self._cancel_idle_timer(guild.id)
             vc = await self._ensure_connected(guild, channel)
-            audio_path: Optional[Path] = None
+            get_cog = getattr(self.bot, "get_cog", None)
+            listen_cog = get_cog("VoiceListenCog") if callable(get_cog) else None
+            begin_playback = getattr(listen_cog, "begin_playback", None)
+            end_playback = getattr(listen_cog, "end_playback", None)
+            playback_started = False
+            audio_queue: asyncio.Queue[object] = asyncio.Queue(maxsize=1)
+            producer_task: Optional[asyncio.Task[None]] = None
+
+            async def _synthesize_chunk(text: str) -> Path:
+                synthesis_task = self.bot.loop.create_task(
+                    asyncio.to_thread(synthesize_to_temp, text, lang)
+                )
+                try:
+                    return await asyncio.shield(synthesis_task)
+                except asyncio.CancelledError:
+                    try:
+                        generated_path = await synthesis_task
+                    except Exception as exc:
+                        logger.warning(
+                            "Síntese Piper falhou durante o cancelamento: %s",
+                            exc,
+                        )
+                    else:
+                        _remove_temp_audio(generated_path)
+                    raise
+
+            async def _prepare_audio_chunks() -> None:
+                try:
+                    async for text_chunk in text_chunks:
+                        if not isinstance(text_chunk, str):
+                            raise TypeError(
+                                "Cada trecho de fala precisa ser uma string; "
+                                f"recebido {type(text_chunk).__name__}."
+                            )
+                        clean_chunk = text_chunk.strip()
+                        if not clean_chunk:
+                            continue
+
+                        synthesis_started = time.perf_counter()
+                        audio_path = await _synthesize_chunk(clean_chunk)
+                        queued = False
+                        try:
+                            audio_size = audio_path.stat().st_size
+                            await audio_queue.put(audio_path)
+                            queued = True
+                        finally:
+                            if not queued:
+                                _remove_temp_audio(audio_path)
+                        logger.info(
+                            "Trecho TTS sintetizado em %.0f ms (%d bytes).",
+                            (time.perf_counter() - synthesis_started) * 1000,
+                            audio_size,
+                        )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    await audio_queue.put(exc)
+                else:
+                    await audio_queue.put(_STREAM_END)
+
             try:
-                audio_path = await asyncio.to_thread(
-                    synthesize_to_temp,
-                    clean_text,
-                    lang,
-                )
+                producer_task = self.bot.loop.create_task(_prepare_audio_chunks())
+                played_any = False
+                while True:
+                    item = await audio_queue.get()
+                    if item is _STREAM_END:
+                        break
+                    if isinstance(item, Exception):
+                        raise item
+                    if not isinstance(item, Path):
+                        raise TypeError("O produtor TTS retornou um item inválido.")
 
-                done = asyncio.Event()
-                playback_error: list[BaseException] = []
+                    audio_path = item
+                    try:
+                        if not playback_started and callable(begin_playback):
+                            begin_playback(guild.id)
+                            playback_started = True
 
-                def _after_play(err: Optional[BaseException]) -> None:
-                    if err is not None:
-                        playback_error.append(err)
-                    self.bot.loop.call_soon_threadsafe(done.set)
+                        done = asyncio.Event()
+                        playback_error: list[BaseException] = []
 
-                source = discord.FFmpegOpusAudio(
-                    str(audio_path),
-                    executable=ffmpeg_executable,
-                )
-                vc.play(source, after=_after_play)
-                await done.wait()
+                        def _after_play(err: Optional[BaseException]) -> None:
+                            if err is not None:
+                                playback_error.append(err)
+                            self.bot.loop.call_soon_threadsafe(done.set)
 
-                if playback_error:
-                    raise playback_error[0]
-                return True
+                        source = discord.FFmpegOpusAudio(
+                            str(audio_path),
+                            executable=ffmpeg_executable,
+                        )
+                        vc.play(source, after=_after_play)
+                        await done.wait()
+
+                        if playback_error:
+                            raise playback_error[0]
+                        played_any = True
+                    finally:
+                        _remove_temp_audio(audio_path)
+                return played_any
             finally:
                 try:
-                    if audio_path is not None:
+                    if producer_task is not None and not producer_task.done():
+                        producer_task.cancel()
+                    if producer_task is not None:
                         try:
-                            audio_path.unlink()
-                        except FileNotFoundError:
+                            await producer_task
+                        except asyncio.CancelledError:
                             pass
+                    while not audio_queue.empty():
+                        item = audio_queue.get_nowait()
+                        if isinstance(item, Path):
+                            _remove_temp_audio(item)
                 finally:
-                    self._schedule_idle_disconnect(guild)
+                    try:
+                        if playback_started and callable(end_playback):
+                            end_playback(guild.id)
+                    finally:
+                        self._schedule_idle_disconnect(guild)
 
     async def leave(self, guild: discord.Guild) -> None:
         self._cancel_idle_timer(guild.id)
@@ -150,3 +267,12 @@ async def setup(bot: commands.Bot):
     cfg = getattr(bot, "config", None)
     geral_call_id = getattr(cfg, "general_voice_channel_id", GERAL_CALL_ID)
     await bot.add_cog(VoiceCog(bot, geral_call_id=geral_call_id))
+    if TTS_BACKEND.strip().lower() == "piper":
+        bot.loop.create_task(_warm_piper())
+
+
+async def _warm_piper() -> None:
+    try:
+        await asyncio.to_thread(warm_up)
+    except (FileNotFoundError, RuntimeError) as exc:
+        logger.warning("Piper não foi pré-carregado; será carregado ao falar: %s", exc)

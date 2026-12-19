@@ -133,3 +133,8 @@ def synthesize_to_temp(text: str, lang: str = "pt") -> Path:
     raise ValueError(
         f"TTS_BACKEND inválido: {backend!r}. Use 'piper' ou 'gtts'."
     )
+
+
+def warm_up() -> None:
+    if TTS_BACKEND.strip().lower() == "piper":
+        _get_piper_voice()
