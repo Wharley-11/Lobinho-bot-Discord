@@ -267,11 +267,11 @@ class SeedFinderCog(commands.Cog):
         guild: discord.Guild,
         author: discord.abc.User,
         name: str,
-        note: str,
-        image_url: str,
         x: int,
         y: int,
-        z: int
+        z: int,
+        note: str,
+        image_url: str
     ) -> tuple[int | None, int | None]:
         channel = guild.get_channel(PINS_CHANNEL_ID)
         if not isinstance(channel, discord.TextChannel):
@@ -322,7 +322,7 @@ class SeedFinderCog(commands.Cog):
                 )
 
             channel_id, message_id = await self._publish_pin_message(
-                interaction.guild, interaction.user, nome, nota, imagem_url, x, y, z
+                interaction.guild, interaction.user, nome, x, y, z, nota, imagem_url
             )
             self.service.pins.upsert_pin(
                 guild_id=interaction.guild.id,
@@ -405,7 +405,7 @@ class SeedFinderCog(commands.Cog):
             await self._remove_pin_message(ctx.guild, old.channel_id, old.message_id)
 
         channel_id, message_id = await self._publish_pin_message(
-            ctx.guild, ctx.author, nome, nota, final_image_url
+            ctx.guild, ctx.author, nome, x, y, z, nota, final_image_url
         )
         self.service.pins.upsert_pin(
             guild_id=ctx.guild.id,
