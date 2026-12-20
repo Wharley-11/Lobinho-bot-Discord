@@ -16,6 +16,8 @@ EXTENSOES = [
     "cogs.voice_listen",
     "cogs.curios_pokemon",
     "cogs.truco",
+    "cogs.seed_finder",
+    "cogs.minecraft",
 ]
 
 

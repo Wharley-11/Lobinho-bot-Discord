@@ -121,3 +121,24 @@ class PainelView(discord.ui.View):
                 view=ConfirmarDesligar(self.servidor, interaction.user.id),
                 ephemeral=True,
             )
+
+class PainelHubView(PainelView):
+    """Extensão do painel para navegação a partir do hub /minecraft."""
+
+    def __init__(
+        self,
+        servidor: Servidor,
+        on_voltar_hub: Callable[[discord.Interaction], Awaitable[None]],
+    ) -> None:
+        super().__init__(servidor)
+        self._on_voltar_hub = on_voltar_hub
+
+    @discord.ui.button(
+        label="Voltar ao Hub",
+        style=discord.ButtonStyle.secondary,
+        row=1,
+    )
+    async def voltar_hub(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        await self._on_voltar_hub(interaction)
