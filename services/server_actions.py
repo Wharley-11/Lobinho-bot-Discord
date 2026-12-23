@@ -26,6 +26,13 @@ MINECRAFT_ALREADY_RUNNING_MESSAGE = (
 )
 REQUEST_DENIED_MESSAGE = "Pedido negado pelo dono(a) do servidor."
 REQUEST_CONFIRMATION_TIMEOUT = 15.0
+MINECRAFT_WORLD_FROZEN_MESSAGE = (
+    "Aparentemente o mundo travou, aguarde alguns minutos e tente novamente "
+    "utilizando a função convidar."
+)
+LOADING_SLOW_FEEDBACK_MESSAGE = "O carregamento está lento, aguarde um pouco mais..."
+LOADING_POLL_INTERVAL = 3.0
+LOADING_STALLED_LIMIT = 5
 
 
 class MinecraftAutomationError(RuntimeError):
@@ -40,6 +47,10 @@ class MinecraftScreenTimeout(MinecraftAutomationError):
     """Uma tela esperada nao apareceu dentro do tempo limite."""
 
 
+class MinecraftWorldFrozenError(MinecraftAutomationError):
+    """O carregamento permaneceu estatico por varias verificacoes."""
+
+
 class MinecraftInviteError(MinecraftAutomationError):
     """A selecao ou o envio do convite falhou."""
 
@@ -50,7 +61,7 @@ class InviteConfig:
     target_nick: str = ""
     checkbox_offset_x: int = 95
     launch_timeout: float = 60.0
-    world_load_timeout: float = 120.0
+    world_load_timeout: float = 300.0
     modal_timeout: float = 45.0
     max_scroll_attempts: int = 8
     ocr_scale: float = 1.5
@@ -88,17 +99,39 @@ def _validate_nick(nick: str) -> str:
     return normalized
 
 
-async def start_server(nome: str) -> str:
+async def start_server(
+    nome: str,
+    on_progress: Optional[Callable[[str], Awaitable[None]]] = None,
+) -> str:
     """Abre o mundo configurado e envia um convite para o usuario informado."""
     nick = _validate_nick(nome)
+    timeout_seconds: float = REQUEST_CONFIRMATION_TIMEOUT
     confirmed = await asyncio.to_thread(
         _confirm_invite_request_sync,
-        REQUEST_CONFIRMATION_TIMEOUT,
+        timeout_seconds,
+        nick,
     )
     if not confirmed:
         return REQUEST_DENIED_MESSAGE
     cfg = InviteConfig(target_nick=nick)
-    return await asyncio.to_thread(open_world_and_invite_sync, cfg)
+    progress_callback: Optional[Callable[[str], None]] = None
+    if callable(on_progress):
+        loop = asyncio.get_running_loop()
+
+        def _emit_progress(message: str) -> None:
+            try:
+                future = asyncio.run_coroutine_threadsafe(on_progress(message), loop)
+                future.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
+            except RuntimeError:
+                pass
+
+        progress_callback = _emit_progress
+
+    return await asyncio.to_thread(
+        open_world_and_invite_sync,
+        cfg,
+        on_progress=progress_callback,
+    )
 
 
 async def invite_server(
@@ -111,12 +144,14 @@ async def invite_server(
     """Solicita confirmacao local e envia o convite pelo painel Social."""
     nick = _validate_nick(nome)
     cfg = InviteConfig(target_nick=nick)
+    timeout_seconds: float = REQUEST_CONFIRMATION_TIMEOUT
     if on_waiting is not None:
         await on_waiting()
     if not already_confirmed:
         confirmed = await asyncio.to_thread(
             _confirm_invite_request_sync,
-            REQUEST_CONFIRMATION_TIMEOUT,
+            timeout_seconds,
+            nick,
         )
         if not confirmed:
             return REQUEST_DENIED_MESSAGE
@@ -153,7 +188,7 @@ def _minecraft_is_running_sync() -> bool:
     return _find_minecraft_window() is not None
 
 
-def _confirm_invite_request_sync(timeout_seconds: float = 15.0) -> bool:
+def _confirm_invite_request_sync(timeout_seconds: float = 15.0, nick: str = "") -> bool:
     _validate_platform()
     import winsound
 
@@ -164,7 +199,7 @@ def _confirm_invite_request_sync(timeout_seconds: float = 15.0) -> bool:
     winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
     result = ctypes.windll.user32.MessageBoxTimeoutW(
         None,
-        ctypes.c_wchar_p("Auu! Recebi um convite do Mine, vamos lá?"),
+        ctypes.c_wchar_p(f"Auu! Recebi um convite do {nick}, vamos lá?"),
         ctypes.c_wchar_p("Convite do Minecraft"),
         message_box_yes_no
         | message_box_question
@@ -487,10 +522,42 @@ def _is_in_world_hud(img: np.ndarray, scale: float = 1.5) -> bool:
     return False
 
 
-def _wait_until_in_world(win, timeout: float) -> object:
+def _frames_are_similar(
+    prev_bgr: np.ndarray,
+    curr_bgr: np.ndarray,
+    threshold: float = 2.0,
+) -> bool:
+    prev_small = cv2.resize(
+        cv2.cvtColor(prev_bgr, cv2.COLOR_BGR2GRAY),
+        (320, 180),
+    )
+    curr_small = cv2.resize(
+        cv2.cvtColor(curr_bgr, cv2.COLOR_BGR2GRAY),
+        (320, 180),
+    )
+    diff = float(
+        np.mean(
+            np.abs(
+                curr_small.astype(np.float32) - prev_small.astype(np.float32)
+            )
+        )
+    )
+    return diff <= threshold
+
+
+def _wait_until_in_world(
+    win,
+    timeout: float,
+    *,
+    on_progress: Optional[Callable[[str], None]] = None,
+    poll_interval: float = LOADING_POLL_INTERVAL,
+    stalled_limit: int = LOADING_STALLED_LIMIT,
+) -> object:
     deadline = time.perf_counter() + timeout
     atual = win
     stable_detections = 0
+    last_loading_frame: Optional[np.ndarray] = None
+    unchanged_attempts = 0
     time.sleep(0.3)
 
     while time.perf_counter() < deadline:
@@ -508,6 +575,33 @@ def _wait_until_in_world(win, timeout: float) -> object:
                     return atual
             else:
                 stable_detections = 0
+
+            items = _ocr_items(confirm_img, scale=1.0)
+            joined = " ".join(
+                _normalize_text(text)
+                for _, text, score in items
+                if score >= 0.35
+            )
+            if "carregando" in joined:
+                if (
+                    last_loading_frame is not None
+                    and _frames_are_similar(last_loading_frame, confirm_img)
+                ):
+                    unchanged_attempts += 1
+                    if unchanged_attempts >= stalled_limit:
+                        raise MinecraftWorldFrozenError(
+                            MINECRAFT_WORLD_FROZEN_MESSAGE
+                        )
+                    if on_progress is not None:
+                        on_progress(LOADING_SLOW_FEEDBACK_MESSAGE)
+                else:
+                    unchanged_attempts = 0
+                last_loading_frame = confirm_img.copy()
+                time.sleep(poll_interval)
+                continue
+
+            last_loading_frame = None
+            unchanged_attempts = 0
         except gw.PyGetWindowException:
             remaining = max(1.0, deadline - time.perf_counter())
             atual = _get_minecraft_window(timeout=remaining)
@@ -864,8 +958,7 @@ def _select_target_user_in_modal(win, cfg: InviteConfig) -> None:
                 diff = float(
                     np.mean(
                         np.abs(
-                            patch_after.astype(np.float32)
-                            - patch_before.astype(np.float32)
+                            patch_after.astype(np.float32) - patch_before.astype(np.float32)
                         )
                     )
                 )
@@ -920,7 +1013,11 @@ def _find_world_row(win, world_name: str) -> Optional[tuple[int, int]]:
     return None
 
 
-def open_world_and_invite_sync(cfg: InviteConfig) -> str:
+def open_world_and_invite_sync(
+    cfg: InviteConfig,
+    *,
+    on_progress: Optional[Callable[[str], None]] = None,
+) -> str:
     _validate_platform()
     cfg.target_nick = _validate_nick(cfg.target_nick)
     if _find_minecraft_window() is not None:
@@ -951,7 +1048,11 @@ def open_world_and_invite_sync(cfg: InviteConfig) -> str:
         win = _rel_click(win, 0.35, 0.32)
     time.sleep(0.8)
 
-    win = _wait_until_in_world(win, timeout=cfg.world_load_timeout)
+    win = _wait_until_in_world(
+        win,
+        timeout=cfg.world_load_timeout,
+        on_progress=on_progress,
+    )
 
     pydirectinput.press("esc")
     time.sleep(0.8)

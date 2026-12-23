@@ -11,14 +11,12 @@ from views.painel import PainelHubView, criar_embed_painel
 from views.seed_gui import (
     HitsPaginationView,
     NetherLinkView,
-    PinsPaginationView,
     build_hits_embed,
     build_pins_embed,
     build_seed_info_embed,
 )
 
 if TYPE_CHECKING:
-    from cogs.seed_finder import SeedFinderCog
     from cogs.servidor import Servidor
 
 HubAction = Callable[[discord.Interaction], Awaitable[None]]

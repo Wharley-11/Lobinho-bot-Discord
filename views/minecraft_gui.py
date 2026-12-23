@@ -9,7 +9,11 @@ from services.seed_finder import SeedConfig
 HubAction = Callable[[discord.Interaction], Awaitable[None]]
 QuickFindCallback = Callable[[discord.Interaction, str, int, int, int], Awaitable[None]]
 QuickScanCallback = Callable[[discord.Interaction, int, int, int], Awaitable[None]]
+QuickMapCallback = Callable[[discord.Interaction, int, int, int], Awaitable[None]]
 QuickNetherCallback = Callable[[discord.Interaction, int, int, int, str], Awaitable[None]]
+QuickEditPinCallback = Callable[
+    [discord.Interaction, str, int, int, int, str, str], Awaitable[None]
+]
 
 
 def build_minecraft_hub_embed(
@@ -42,14 +46,17 @@ def build_minecraft_hub_embed(
         value=(
             "• **Buscar estrutura**: localiza a ocorrencia mais proxima\n"
             "• **Escanear area**: varre arredores e permite abrir thread de expedicao\n"
-            "• **Rota**: ordena estruturas por menor deslocamento\n"
             "• **Nether Link**: converte Overworld <-> Nether (8:1)\n"
             "• **Marcadores**: lista pins salvos na minha memória :)\n"
+            "• **Mapa**: gera imagem do Overworld com biomas, estruturas e pins\n"
+            "• **Seed / Cache**: exibe configuracao ativa e estado do cache\n"
             "• **Server**: abre a GUI do servidor (`painel.py`)"
         ),
         inline=False,
     )
-    embed.set_footer(text="Dica: comandos diretos como /find_structures e /pins continuam ativos.")
+    embed.set_footer(
+        text="Dica: comandos diretos como /find_structures e /pins continuam ativos."
+    )
     return embed
 
 
@@ -111,6 +118,34 @@ class _QuickScanModal(discord.ui.Modal, title="Escanear area"):
         await self._on_submit_cb(interaction, x, z, radius)
 
 
+class _QuickMapModal(discord.ui.Modal, title="Mapa do Overworld"):
+    coords_radius = discord.ui.TextInput(
+        label="Centro e raio (x z raio)",
+        placeholder="Ex.: 0 0 512",
+        default="0 0 512",
+        max_length=40,
+    )
+
+    def __init__(self, on_submit_cb: QuickMapCallback) -> None:
+        super().__init__()
+        self._on_submit_cb = on_submit_cb
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        try:
+            parts = self.coords_radius.value.replace(",", " ").split()
+            if len(parts) not in (2, 3):
+                raise ValueError
+            x, z = int(parts[0]), int(parts[1])
+            radius = int(parts[2]) if len(parts) == 3 else 512
+        except ValueError:
+            await interaction.response.send_message(
+                "Use o formato `x z` ou `x z raio` (ex.: `0 0 512`).",
+                ephemeral=True,
+            )
+            return
+        await self._on_submit_cb(interaction, x, z, radius)
+
+
 class _QuickNetherModal(discord.ui.Modal, title="Nether Link"):
     coords = discord.ui.TextInput(
         label="Coordenadas (x y z)",
@@ -144,12 +179,80 @@ class _QuickNetherModal(discord.ui.Modal, title="Nether Link"):
         )
 
 
+class EditPinModal(discord.ui.Modal, title="Editar marcador"):
+    coords = discord.ui.TextInput(
+        label="Novas coordenadas (x y z)",
+        placeholder="Ex.: 120 64 -300",
+        max_length=40,
+    )
+    note = discord.ui.TextInput(
+        label="Nota",
+        required=False,
+        max_length=120,
+    )
+    image_url = discord.ui.TextInput(
+        label="URL da foto/print (opcional)",
+        required=False,
+        max_length=300,
+    )
+    pin_icon_url = discord.ui.TextInput(
+        label="URL do ícone PNG (16x16 ou 32x32)",
+        required=False,
+        max_length=300,
+    )
+
+    def __init__(
+        self,
+        pin_name: str,
+        *,
+        current_x: int,
+        current_y: int,
+        current_z: int,
+        current_note: str = "",
+        current_image_url: str = "",
+        current_pin_icon_url: str = "",
+        on_submit_cb: QuickEditPinCallback,
+    ) -> None:
+        super().__init__(title=f"Editar: {pin_name[:35]}")
+        self._pin_name = pin_name
+        self._on_submit_cb = on_submit_cb
+        self.coords.default = f"{current_x} {current_y} {current_z}"
+        self.note.default = current_note
+        self.image_url.default = current_image_url
+        self.pin_icon_url.default = current_pin_icon_url
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        try:
+            parts = self.coords.value.replace(",", " ").split()
+            if len(parts) != 3:
+                raise ValueError
+            x, y, z = int(parts[0]), int(parts[1]), int(parts[2])
+        except ValueError:
+            await interaction.response.send_message(
+                "Informe coordenadas validas no formato `x y z`.",
+                ephemeral=True,
+            )
+            return
+
+        await self._on_submit_cb(
+            interaction,
+            self._pin_name,
+            x,
+            y,
+            z,
+            self.note.value.strip(),
+            self.image_url.value.strip(),
+            self.pin_icon_url.value.strip(),
+        )
+
+
 class MinecraftHubView(discord.ui.View):
     def __init__(
         self,
         *,
         on_quick_find: QuickFindCallback,
         on_quick_scan: QuickScanCallback,
+        on_quick_map: QuickMapCallback,
         on_quick_nether: QuickNetherCallback,
         on_open_pins: HubAction,
         on_open_seed_info: HubAction,
@@ -159,6 +262,7 @@ class MinecraftHubView(discord.ui.View):
         super().__init__(timeout=timeout)
         self._on_quick_find = on_quick_find
         self._on_quick_scan = on_quick_scan
+        self._on_quick_map = on_quick_map
         self._on_quick_nether = on_quick_nether
         self._on_open_pins = on_open_pins
         self._on_open_seed_info = on_open_seed_info
@@ -181,6 +285,12 @@ class MinecraftHubView(discord.ui.View):
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
         await interaction.response.send_modal(_QuickNetherModal(self._on_quick_nether))
+
+    @discord.ui.button(label="Mapa", style=discord.ButtonStyle.secondary, row=1)
+    async def map_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        await interaction.response.send_modal(_QuickMapModal(self._on_quick_map))
 
     @discord.ui.button(label="Marcadores", style=discord.ButtonStyle.secondary, row=1)
     async def pins_button(

@@ -1,6 +1,7 @@
 """Painel interativo do servidor: embed, botões e janelas de texto."""
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING, Awaitable, Callable, Optional
 
 import discord
@@ -10,6 +11,10 @@ if TYPE_CHECKING:
 
 COR_PAINEL = discord.Color.from_rgb(48, 7, 105)
 MSG_SEM_PERMISSAO = "Você não tem permissão para usar este botão."
+MSG_FILA_PAINEL = (
+    "Outra pessoa já acionou o server, aguarde um pouquinho. "
+    "Que tal ruivar enquanto esperamos? AaAuuUu! ({posicao}/{total})"
+)
 
 
 def criar_embed_painel() -> discord.Embed:
@@ -94,12 +99,28 @@ class PainelView(discord.ui.View):
 
     @discord.ui.button(label="Iniciar", style=discord.ButtonStyle.success, custom_id="painel:iniciar")
     async def iniciar(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        await interaction.response.send_modal(
-            NomeModal(
-                "Iniciar servidor",
-                lambda nome, _: self.servidor.iniciar(nome),
+        async def _acao_iniciar(nome: str, inter: discord.Interaction) -> Optional[str]:
+            progress_msg: Optional[discord.Message] = None
+            lock = asyncio.Lock()
+
+            async def on_progress(msg: str) -> None:
+                nonlocal progress_msg
+                async with lock:
+                    if progress_msg is None:
+                        progress_msg = await inter.followup.send(msg, ephemeral=True)
+                    else:
+                        await progress_msg.edit(content=msg)
+
+            async def on_queued(posicao: int, total: int) -> None:
+                await on_progress(MSG_FILA_PAINEL.format(posicao=posicao, total=total))
+
+            return await self.servidor.iniciar(
+                nome,
+                on_progress=on_progress,
+                on_queued=on_queued,
             )
-        )
+
+        await interaction.response.send_modal(NomeModal("Iniciar servidor", _acao_iniciar))
 
     @discord.ui.button(label="Convidar", style=discord.ButtonStyle.primary, custom_id="painel:convidar")
     async def convidar(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -121,6 +142,7 @@ class PainelView(discord.ui.View):
                 view=ConfirmarDesligar(self.servidor, interaction.user.id),
                 ephemeral=True,
             )
+
 
 class PainelHubView(PainelView):
     """Extensão do painel para navegação a partir do hub /minecraft."""

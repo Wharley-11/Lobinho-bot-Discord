@@ -12,6 +12,29 @@ import httpx
 
 DEFAULT_API_URL = "https://api.mineseedfinder.com"
 
+# Legenda do /GetBiomes (outputformat=json): um caractere por amostra.
+BIOME_CHARS: dict[str, str] = dict(
+    zip(
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012345",
+        (
+            "ocean plains desert windswept_hills forest taiga swamp river frozen_ocean "
+            "frozen_river snowy_plains mushroom_fields beach jungle sparse_jungle deep_ocean "
+            "stony_shore snowy_beach birch_forest dark_forest snowy_taiga old_growth_pine_taiga "
+            "windswept_forest savanna savanna_plateau badlands wooded_badlands warm_ocean "
+            "lukewarm_ocean cold_ocean deep_warm_ocean deep_lukewarm_ocean deep_cold_ocean "
+            "deep_frozen_ocean sunflower_plains windswept_gravelly_hills flower_forest ice_spikes "
+            "old_growth_birch_forest old_growth_spruce_taiga windswept_savanna eroded_badlands "
+            "bamboo_jungle dripstone_caves lush_caves meadow grove snowy_slopes jagged_peaks "
+            "frozen_peaks stony_peaks deep_dark mangrove_swamp cherry_grove pale_garden "
+            "dappled_forest ice_caves sulfur_caves"
+        ).split(),
+    )
+)
+
+BIOME_SCALE = 16          # blocos entre amostras (máximo aceito pela API)
+BIOME_TILE_SIZES = (200, 100)  # amostras por lado; 100 se o servidor recusar 200
+BIOME_MAX_TILES = 64
+
 
 class SeedFinderAPIError(RuntimeError):
     """Erro retornado pela API do MineSeedFinder."""
@@ -67,6 +90,7 @@ class PinRecord:
     z: int
     note: str
     image_url: str
+    icon_url: str
     channel_id: int | None
     message_id: int | None
     author_id: int
@@ -133,6 +157,7 @@ class PinsRepository:
                     z INTEGER NOT NULL,
                     note TEXT NOT NULL DEFAULT '',
                     image_url TEXT NOT NULL DEFAULT '',
+                    icon_url TEXT NOT NULL DEFAULT '',
                     channel_id INTEGER,
                     message_id INTEGER,
                     author_id INTEGER NOT NULL,
@@ -141,13 +166,14 @@ class PinsRepository:
                 )
                 """
             )
-            # Garante compatibilidade com bancos criados antes dessa atualização
             existing_cols = {
                 row["name"]
                 for row in conn.execute("PRAGMA table_info(pins)").fetchall()
             }
             if "image_url" not in existing_cols:
                 conn.execute("ALTER TABLE pins ADD COLUMN image_url TEXT NOT NULL DEFAULT ''")
+            if "icon_url" not in existing_cols:
+                conn.execute("ALTER TABLE pins ADD COLUMN icon_url TEXT NOT NULL DEFAULT ''")
             if "channel_id" not in existing_cols:
                 conn.execute("ALTER TABLE pins ADD COLUMN channel_id INTEGER")
             if "message_id" not in existing_cols:
@@ -165,6 +191,7 @@ class PinsRepository:
         note: str,
         author_id: int,
         image_url: str = "",
+        icon_url: str = "",
         channel_id: int | None = None,
         message_id: int | None = None,
     ) -> None:
@@ -173,16 +200,17 @@ class PinsRepository:
             conn.execute(
                 """
                 INSERT INTO pins (
-                    guild_id, name, x, y, z, note, image_url,
+                    guild_id, name, x, y, z, note, image_url, icon_url,
                     channel_id, message_id, author_id, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(guild_id, name) DO UPDATE SET
                     x = excluded.x,
                     y = excluded.y,
                     z = excluded.z,
                     note = excluded.note,
                     image_url = excluded.image_url,
+                    icon_url = excluded.icon_url,
                     channel_id = excluded.channel_id,
                     message_id = excluded.message_id,
                     author_id = excluded.author_id,
@@ -196,6 +224,7 @@ class PinsRepository:
                     z,
                     note.strip(),
                     image_url.strip(),
+                    icon_url.strip(),
                     channel_id,
                     message_id,
                     author_id,
@@ -208,7 +237,7 @@ class PinsRepository:
         with self._connect() as conn:
             row = conn.execute(
                 """
-                SELECT id, guild_id, name, x, y, z, note, image_url,
+                SELECT id, guild_id, name, x, y, z, note, image_url, icon_url,
                        channel_id, message_id, author_id, created_at
                 FROM pins
                 WHERE guild_id = ? AND name = ?
@@ -221,7 +250,7 @@ class PinsRepository:
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT id, guild_id, name, x, y, z, note, image_url,
+                SELECT id, guild_id, name, x, y, z, note, image_url, icon_url,
                        channel_id, message_id, author_id, created_at
                 FROM pins
                 WHERE guild_id = ?
@@ -242,6 +271,7 @@ class PinsRepository:
             )
             conn.commit()
         return pin
+
 
 def cardinal_direction(dx: float, dz: float) -> str:
     if dx == 0 and dz == 0:
@@ -302,13 +332,20 @@ class SeedFinderService:
     def mc_param(self) -> str:
         return _to_mc_param(self.config.edition, self.config.version)
 
-    async def _request_json(
-        self, path: str, params: dict[str, Any], *, use_cache: bool = True
+    async def _request_raw(
+        self,
+        path: str,
+        params: dict[str, Any],
+        *,
+        expect_json: bool = True,
+        use_cache: bool = True,
     ) -> Any:
+        kind = "json" if expect_json else "text"
         cache_key = (
             self.config.seed,
             self.mc_param,
             path,
+            kind,
             tuple(sorted(params.items())),
         )
         if use_cache:
@@ -342,12 +379,99 @@ class SeedFinderService:
                     detail = resp.text.strip()[:200] or f"HTTP {resp.status_code}"
                     raise SeedFinderAPIError(resp.status_code, detail, retry_after=retry_after)
 
-                payload = resp.json()
+                payload: Any = resp.json() if expect_json else resp.text.strip()
                 if use_cache:
                     self._cache.set(cache_key, payload)
                 return payload
 
         raise SeedFinderAPIError(429, "Limite de requisicoes excedido no MineSeedFinder.")
+
+    async def _request_json(
+        self, path: str, params: dict[str, Any], *, use_cache: bool = True
+    ) -> Any:
+        return await self._request_raw(path, params, expect_json=True, use_cache=use_cache)
+
+    async def _request_text(
+        self, path: str, params: dict[str, Any], *, use_cache: bool = True
+    ) -> str:
+        raw = await self._request_raw(path, params, expect_json=False, use_cache=use_cache)
+        return raw if isinstance(raw, str) else str(raw)
+
+    async def _fetch_biome_tile(self, x: int, z: int, size: int) -> list[str]:
+        params: dict[str, Any] = {
+            "seed": self.config.seed,
+            "mc": "java" if self.config.edition.strip().lower().startswith("j") else "bedrock",
+            "x": x,
+            "z": z,
+            "size": size,
+            "scale": BIOME_SCALE,
+            "outputformat": "json",
+        }
+        version = (self.config.version or "").strip()
+        if params["mc"] == "bedrock" and version == "26.7":
+            version = "26.70"
+        if version:
+            params["version"] = version
+
+        try:
+            raw = await self._request_json("/GetBiomes", params)
+        except SeedFinderAPIError as exc:
+            if exc.status_code != 400 or "version" not in str(exc) or "version" not in params:
+                raise
+            params.pop("version")
+            raw = await self._request_json("/GetBiomes", params)
+
+        if not isinstance(raw, list) or not raw or not all(isinstance(row, str) for row in raw):
+            raise RuntimeError("Resposta inesperada de /GetBiomes.")
+        return raw
+
+    async def sample_biomes_grid(
+        self, center_x: int, center_z: int, radius: int, *, step: int = BIOME_SCALE
+    ) -> list[Any]:
+        """Amostra a área retangular do mapa. `step` é mantido só por compatibilidade."""
+        from services.overworld_map import MAP_HEIGHT, MAP_WIDTH, BiomeSample
+
+        half_h = radius
+        half_w = math.ceil(radius * MAP_WIDTH / MAP_HEIGHT)
+
+        samples: list[BiomeSample] = []
+        last_error: SeedFinderAPIError | None = None
+
+        for size in BIOME_TILE_SIZES:
+            span = size * BIOME_SCALE
+            cols = math.ceil(2 * half_w / span)
+            rows = math.ceil(2 * half_h / span)
+            if cols * rows > BIOME_MAX_TILES:
+                raise ValueError("Raio grande demais para gerar o mapa de biomas.")
+
+            start_x = center_x - cols * span // 2
+            start_z = center_z - rows * span // 2
+            samples = []
+            try:
+                for row in range(rows):
+                    for col in range(cols):
+                        tile_x = start_x + col * span + span // 2
+                        tile_z = start_z + row * span + span // 2
+                        grid = await self._fetch_biome_tile(tile_x, tile_z, size)
+                        if len(grid) != size:
+                            raise SeedFinderAPIError(400, "size limitado pelo servidor")
+                        for zi, line in enumerate(grid):
+                            wz = tile_z + (zi - size // 2) * BIOME_SCALE
+                            if abs(wz - center_z) > half_h + BIOME_SCALE:
+                                continue
+                            for xi, char in enumerate(line):
+                                wx = tile_x + (xi - size // 2) * BIOME_SCALE
+                                if abs(wx - center_x) > half_w + BIOME_SCALE:
+                                    continue
+                                biome = BIOME_CHARS.get(char, "unknown")
+                                samples.append(BiomeSample(x=wx, z=wz, biome=biome))
+                return samples
+            except SeedFinderAPIError as exc:
+                if exc.status_code != 400 or "size" not in str(exc):
+                    raise
+                last_error = exc
+
+        raise RuntimeError(f"Falha ao amostrar biomas: {last_error}")
 
     async def check_status(self) -> dict[str, Any]:
         raw = await self._request_json("/status", {}, use_cache=False)

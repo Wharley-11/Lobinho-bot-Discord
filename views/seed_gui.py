@@ -7,7 +7,10 @@ import discord
 from services.seed_finder import PinRecord, SeedConfig, StructureHit
 
 CreatePinCallback = Callable[
-    [discord.Interaction, str, int, int, int, str, str], Awaitable[None]
+    [discord.Interaction, str, int, int, int, str, str, str], Awaitable[None]
+]
+EditPinCallback = Callable[
+    [discord.Interaction, str, int, int, int, str, str, str], Awaitable[None]
 ]
 DeletePinCallback = Callable[[discord.Interaction, str], Awaitable[None]]
 
@@ -194,7 +197,8 @@ def build_pins_embed(pins: list[PinRecord], page: int, per_page: int = 8) -> dis
         for p in chunk:
             nota = f" — `{p.note}`" if p.note else ""
             img = " [img]" if p.image_url else ""
-            lines.append(f"**{p.name}**: ({p.x}, {p.y}, {p.z}){nota}{img}")
+            icon = " [icone]" if p.icon_url else ""
+            lines.append(f"**{p.name}**: ({p.x}, {p.y}, {p.z}){nota}{icon}{img}")
         embed.description = "\n".join(lines)
 
     embed.set_footer(text=f"Pagina {page + 1}/{total_pages} | Total: {len(pins)}")
@@ -212,6 +216,11 @@ class _CreatePinModal(discord.ui.Modal, title="Criar novo pin"):
         placeholder="Ex.: 120 64 -300",
         max_length=40,
     )
+    icone_pin_url = discord.ui.TextInput(
+        label="URL do ícone PNG (16x16 ou 32x32)",
+        placeholder="https://... (obrigatório para ícone do mapa)",
+        max_length=300,
+    )
     nota = discord.ui.TextInput(
         label="Descricao (opcional)",
         style=discord.TextStyle.paragraph,
@@ -219,7 +228,7 @@ class _CreatePinModal(discord.ui.Modal, title="Criar novo pin"):
         max_length=300,
     )
     imagem_url = discord.ui.TextInput(
-        label="Link da imagem (opcional)",
+        label="Link da foto/print (opcional)",
         placeholder="https://... (ou use /pin_coord para anexar)",
         required=False,
         max_length=300,
@@ -242,6 +251,14 @@ class _CreatePinModal(discord.ui.Modal, title="Criar novo pin"):
             )
             return
 
+        icon_url = self.icone_pin_url.value.strip()
+        if not icon_url.startswith(("http://", "https://")):
+            await interaction.response.send_message(
+                "Informe uma URL válida (`http://` ou `https://`) para o ícone PNG do pin.",
+                ephemeral=True,
+            )
+            return
+
         image_url = self.imagem_url.value.strip()
         if image_url and not image_url.startswith(("http://", "https://")):
             await interaction.response.send_message(
@@ -258,8 +275,177 @@ class _CreatePinModal(discord.ui.Modal, title="Criar novo pin"):
             z,
             self.nota.value.strip(),
             image_url,
+            icon_url,
         )
 
+
+class _EditPinModal(discord.ui.Modal, title="Editar pin"):
+    coords = discord.ui.TextInput(
+        label="Coordenadas (x y z)",
+        max_length=40,
+    )
+    icone_pin_url = discord.ui.TextInput(
+        label="URL do ícone PNG (16x16 ou 32x32)",
+        required=False,
+        max_length=300,
+    )
+    nota = discord.ui.TextInput(
+        label="Descricao (opcional)",
+        style=discord.TextStyle.paragraph,
+        required=False,
+        max_length=300,
+    )
+    imagem_url = discord.ui.TextInput(
+        label="Link da foto/print (opcional)",
+        required=False,
+        max_length=300,
+    )
+
+    def __init__(self, pin: PinRecord, on_edit: EditPinCallback) -> None:
+        super().__init__(title=f"Editar: {pin.name[:35]}")
+        self._pin = pin
+        self._on_edit = on_edit
+        self.coords.default = f"{pin.x} {pin.y} {pin.z}"
+        self.icone_pin_url.default = pin.icon_url
+        self.nota.default = pin.note
+        self.imagem_url.default = pin.image_url
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        try:
+            parts = self.coords.value.replace(",", " ").split()
+            if len(parts) != 3:
+                raise ValueError
+            x, y, z = int(parts[0]), int(parts[1]), int(parts[2])
+        except ValueError:
+            await interaction.response.send_message(
+                "Use coordenadas validas no formato `x y z`.",
+                ephemeral=True,
+            )
+            return
+
+        icon_url = self.icone_pin_url.value.strip() or self._pin.icon_url
+        if icon_url and not icon_url.startswith(("http://", "https://")):
+            await interaction.response.send_message(
+                "A URL do ícone deve começar com `http://` ou `https://`.",
+                ephemeral=True,
+            )
+            return
+
+        image_url = self.imagem_url.value.strip()
+        if image_url and not image_url.startswith(("http://", "https://")):
+            await interaction.response.send_message(
+                "O link da imagem deve comecar com `http://` ou `https://`.",
+                ephemeral=True,
+            )
+            return
+
+        await self._on_edit(
+            interaction,
+            self._pin.name,
+            x,
+            y,
+            z,
+            self.nota.value.strip(),
+            image_url,
+            icon_url,
+        )
+
+
+class _EditPinSelect(discord.ui.Select):
+    def __init__(self, pins: list[PinRecord], on_edit: EditPinCallback) -> None:
+        options = [
+            discord.SelectOption(
+                label=p.name[:100],
+                description=f"({p.x}, {p.y}, {p.z})",
+                value=p.name[:100],
+            )
+            for p in pins[:25]
+        ] or [discord.SelectOption(label="Nenhum pin", value="none")]
+        super().__init__(
+            placeholder="Selecione um pin seu para editar",
+            min_values=1,
+            max_values=1,
+            options=options,
+            disabled=not pins,
+            row=1,
+        )
+        self._pins_by_name = {p.name[:100]: p for p in pins[:25]}
+        self._on_edit = on_edit
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        if self.values[0] == "none":
+            await interaction.response.send_message(
+                "Nao ha pins para editar.", ephemeral=True
+            )
+            return
+        pin = self._pins_by_name.get(self.values[0])
+        if pin is None:
+            await interaction.response.send_message(
+                "Pin nao encontrado.", ephemeral=True
+            )
+            return
+        is_admin = bool(interaction.guild and interaction.permissions.administrator)
+        if pin.author_id != interaction.user.id and not is_admin:
+            await interaction.response.send_message(
+                "Apenas quem criou este pin ou um Administrador pode editá-lo.",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.send_modal(_EditPinModal(pin, self._on_edit))
+
+class _EditPinOwnerView(discord.ui.View):
+    """Seletor efêmero para editar apenas pins do usuário (ou qualquer pin se for admin)."""
+
+    def __init__(
+        self,
+        pins: list[PinRecord],
+        user_id: int,
+        is_admin: bool,
+        on_edit: EditPinCallback,
+        timeout: float = 90.0,
+    ) -> None:
+        super().__init__(timeout=timeout)
+        allowed = pins if is_admin else [p for p in pins if p.author_id == user_id]
+        options = [
+            discord.SelectOption(
+                label=p.name[:100],
+                description=f"({p.x}, {p.y}, {p.z})",
+                value=p.name[:100],
+            )
+            for p in allowed[:25]
+        ] or [discord.SelectOption(label="Nenhum pin editável", value="none")]
+
+        self._pins_by_name = {p.name[:100]: p for p in allowed[:25]}
+        self._on_edit = on_edit
+
+        select = discord.ui.Select(
+            placeholder="Escolha um pin para editar",
+            min_values=1,
+            max_values=1,
+            options=options,
+            disabled=not allowed,
+        )
+        select.callback = self._on_select  # type: ignore[method-assign]
+        self.add_item(select)
+
+    async def _on_select(self, interaction: discord.Interaction) -> None:
+        values = interaction.data.get("values", []) if interaction.data else []
+        chosen = values[0] if values else "none"
+        pin = self._pins_by_name.get(chosen)
+        if pin is None:
+            await interaction.response.send_message(
+                "Você não tem pins editáveis ou o pin não foi encontrado.",
+                ephemeral=True,
+            )
+            return
+        is_admin = bool(interaction.guild and interaction.permissions.administrator)
+        if pin.author_id != interaction.user.id and not is_admin:
+            await interaction.response.send_message(
+                "Apenas quem criou este pin ou um Administrador pode editá-lo.",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.send_modal(_EditPinModal(pin, self._on_edit))
 
 class _DeletePinSelect(discord.ui.Select):
     def __init__(self, pins: list[PinRecord], on_delete: DeletePinCallback) -> None:
@@ -277,7 +463,7 @@ class _DeletePinSelect(discord.ui.Select):
             max_values=1,
             options=options,
             disabled=not pins,
-            row=1,
+            row=2,
         )
         self._on_delete = on_delete
 
@@ -296,6 +482,7 @@ class PinsPaginationView(discord.ui.View):
         pins: list[PinRecord],
         *,
         on_create_pin: CreatePinCallback | None = None,
+        on_edit_pin: EditPinCallback | None = None,
         on_delete_pin: DeletePinCallback | None = None,
         per_page: int = 8,
         timeout: float = 180.0,
@@ -305,10 +492,13 @@ class PinsPaginationView(discord.ui.View):
         self.per_page = per_page
         self.page = 0
         self._on_create_pin = on_create_pin
+        self._on_edit_pin = on_edit_pin
         self._on_delete_pin = on_delete_pin
 
         if on_create_pin is None:
             self.remove_item(self.create_button)
+        if on_edit_pin is None:
+            self.remove_item(self.edit_button)
         if on_delete_pin is not None:
             self.delete_select = _DeletePinSelect(pins, on_delete_pin)
             self.add_item(self.delete_select)
@@ -348,3 +538,25 @@ class PinsPaginationView(discord.ui.View):
     ) -> None:
         if self._on_create_pin is not None:
             await interaction.response.send_modal(_CreatePinModal(self._on_create_pin))
+
+    @discord.ui.button(label="Editar pin", style=discord.ButtonStyle.primary, row=0)
+    async def edit_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if self._on_edit_pin is None:
+            await interaction.response.send_message(
+                "Edição indisponível nesta view.", ephemeral=True
+            )
+            return
+        is_admin = bool(interaction.guild and interaction.permissions.administrator)
+        view = _EditPinOwnerView(
+            self.pins,
+            user_id=interaction.user.id,
+            is_admin=is_admin,
+            on_edit=self._on_edit_pin,
+        )
+        await interaction.response.send_message(
+            "Selecione o pin que você deseja editar:",
+            view=view,
+            ephemeral=True,
+        )

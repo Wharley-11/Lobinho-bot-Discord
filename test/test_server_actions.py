@@ -4,16 +4,19 @@ from typing import cast
 from unittest.mock import AsyncMock, Mock, call, patch
 
 import discord
+import numpy as np
 import pytest
 
 from services.server_actions import (
     InviteConfig,
     MinecraftInviteError,
     MinecraftScreenTimeout,
+    MinecraftWorldFrozenError,
     _open_invite_from_social_panel,
     _click_screen_pos,
     _select_target_user_in_modal,
     _wait_for_text,
+    _wait_until_in_world,
     invite_server,
     start_server,
 )
@@ -346,6 +349,90 @@ def test_start_server_requests_approval_before_automation():
         assert result == "Servidor iniciado."
         confirm.assert_called_once_with(15.0)
         assert start.call_args.args[0].target_nick == "Alex"
+
+    asyncio.run(run_test())
+
+
+def test_start_server_sends_progress_callback_to_worker_thread():
+    async def run_test():
+        on_progress = AsyncMock()
+
+        def start(cfg, *, on_progress):
+            on_progress("O carregamento está lento...")
+            return "Servidor iniciado."
+
+        with (
+            patch(
+                "services.server_actions._confirm_invite_request_sync",
+                return_value=True,
+            ),
+            patch(
+                "services.server_actions.open_world_and_invite_sync",
+                side_effect=start,
+            ),
+        ):
+            result = await start_server("Alex", on_progress=on_progress)
+
+        assert result == "Servidor iniciado."
+        on_progress.assert_awaited_once_with("O carregamento está lento...")
+
+    asyncio.run(run_test())
+
+
+def test_wait_until_in_world_reports_and_detects_stalled_loading():
+    class FakeClock:
+        current = 0.0
+
+        def perf_counter(self):
+            return self.current
+
+        def sleep(self, seconds):
+            self.current += seconds
+
+    win = object()
+    frame = np.zeros((180, 320, 3), dtype="uint8")
+    clock = FakeClock()
+    on_progress = Mock()
+
+    with (
+        patch(
+            "services.server_actions.time",
+            SimpleNamespace(
+                perf_counter=clock.perf_counter,
+                sleep=clock.sleep,
+            ),
+        ),
+        patch(
+            "services.server_actions._capture_window_bgr",
+            return_value=(frame, win),
+        ),
+        patch("services.server_actions._is_in_world_hud", return_value=False),
+        patch(
+            "services.server_actions._ocr_items",
+            return_value=[([], "Carregando", 0.9)],
+        ),
+        pytest.raises(MinecraftWorldFrozenError),
+    ):
+        _wait_until_in_world(
+            win,
+            timeout=30.0,
+            on_progress=on_progress,
+        )
+
+    assert on_progress.call_count == 4
+    assert clock.current == 15.3
+
+
+def test_stalled_world_error_is_returned_without_wrapping():
+    async def run_test():
+        servidor = Servidor(Mock())
+
+        async def stalled_world():
+            raise MinecraftWorldFrozenError("O mundo travou.")
+
+        result = await servidor._executar(stalled_world)
+
+        assert result == "O mundo travou."
 
     asyncio.run(run_test())
 
